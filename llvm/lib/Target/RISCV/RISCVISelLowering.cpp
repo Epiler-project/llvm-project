@@ -901,6 +901,10 @@ RISCVTargetLowering::RISCVTargetLowering(const TargetMachine &TM,
       setMinCmpXchgSizeInBits(8);
     else
       setMinCmpXchgSizeInBits(32);
+  } else if (Subtarget.hasStdExtZaamo()) {
+    // Keep native-width AMOs and aligned loads/stores through AtomicExpandPass
+    // without requiring LR/SC. Unsupported RMW/CAS forms use DAG libcalls.
+    setMaxAtomicSizeInBitsSupported(Subtarget.getXLen());
   } else if (Subtarget.hasForcedAtomics()) {
     setMaxAtomicSizeInBitsSupported(Subtarget.getXLen());
   } else {
@@ -1885,6 +1889,26 @@ RISCVTargetLowering::RISCVTargetLowering(const TargetMachine &TM,
   if (Subtarget.hasStdExtZaamo())
     setOperationAction(ISD::ATOMIC_LOAD_SUB,
                        {MVT::i8, MVT::i16, MVT::i32, XLenVT}, Expand);
+
+  if (Subtarget.hasStdExtZaamo() && !Subtarget.hasStdExtZalrsc()) {
+    // LegalizeDAG queries atomic RMW/CAS actions using the memory VT rather
+    // than the promoted result VT. Keep native-width AMOs legal while lowering
+    // unsupported subword/CAS/NAND forms directly to libcalls without LR/SC.
+    if (!Subtarget.hasStdExtZabha())
+      setOperationAction(
+          {ISD::ATOMIC_SWAP, ISD::ATOMIC_LOAD_ADD, ISD::ATOMIC_LOAD_AND,
+           ISD::ATOMIC_LOAD_OR, ISD::ATOMIC_LOAD_XOR, ISD::ATOMIC_LOAD_MIN,
+           ISD::ATOMIC_LOAD_MAX, ISD::ATOMIC_LOAD_UMIN, ISD::ATOMIC_LOAD_UMAX,
+           ISD::ATOMIC_CMP_SWAP},
+          {MVT::i8, MVT::i16}, LibCall);
+    if (!Subtarget.hasStdExtZacas())
+      setOperationAction(ISD::ATOMIC_CMP_SWAP,
+                         {MVT::i8, MVT::i16, MVT::i32, XLenVT}, LibCall);
+    // With Zacas, AtomicExpand has already formed a CAS loop where legal.
+    // There is no native NAND instruction for a remaining atomic NAND.
+    setOperationAction(ISD::ATOMIC_LOAD_NAND,
+                       {MVT::i8, MVT::i16, MVT::i32, XLenVT}, LibCall);
+  }
 
   if (Subtarget.hasForcedAtomics()) {
     // Force __sync libcalls to be emitted for atomic rmw/cas operations.
@@ -30585,6 +30609,12 @@ RISCVTargetLowering::shouldExpandAtomicRMWInIR(const AtomicRMWInst *AI) const {
     return AtomicExpansionKind::None;
 
   unsigned Size = AI->getType()->getPrimitiveSizeInBits();
+  if (!Subtarget.hasStdExtZalrsc() &&
+      ((Size < 32 && !Subtarget.hasStdExtZabha()) ||
+       (AI->getOperation() == AtomicRMWInst::Nand &&
+        !Subtarget.hasStdExtZacas())))
+    return AtomicExpansionKind::None;
+
   if (AI->getOperation() == AtomicRMWInst::Nand) {
     if (Subtarget.hasStdExtZacas() &&
         (Size >= 32 || Subtarget.hasStdExtZabha()))
@@ -30690,6 +30720,11 @@ RISCVTargetLowering::shouldExpandAtomicCmpXchgInIR(
     return AtomicExpansionKind::None;
 
   unsigned Size = CI->getCompareOperand()->getType()->getPrimitiveSizeInBits();
+  if (!Subtarget.hasStdExtZalrsc() &&
+      (!Subtarget.hasStdExtZacas() ||
+       (Size < 32 && !Subtarget.hasStdExtZabha())))
+    return AtomicExpansionKind::None;
+
   if (!(Subtarget.hasStdExtZabha() && Subtarget.hasStdExtZacas()) &&
       (Size == 8 || Size == 16))
     return AtomicExpansionKind::MaskedIntrinsic;
