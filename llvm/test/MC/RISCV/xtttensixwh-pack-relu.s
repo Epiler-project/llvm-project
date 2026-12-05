@@ -25,9 +25,15 @@
 # CHECK: ttrmwcib3 1, 10, 30
 # CHECK: ttrmwcib3 1, 16, 30
 # CHECK: ttrmwcib3 1, 18, 30
+# CHECK: ttrmwcib2 59, 32, 32
+# CHECK: ttrmwcib2 87, 0, 32
+# CHECK: ttrmwcib2 99, 32, 32
+# CHECK: ttrmwcib2 127, 0, 32
 # INVALID-COUNT-10: error: Wormhole RMWCIB0 does not match an admitted logical form
 # INVALID-COUNT-3: error: Wormhole RMWCIB1 does not match an admitted logical form
 # INVALID-COUNT-2: error: Wormhole RMWCIB3 does not match an admitted logical form
+
+# INVALID-COUNT-3: error: Wormhole RMWCIB2 does not match an admitted logical form
 
 #--- valid.s
 ttrmwcib0 2, 4, 60
@@ -58,6 +64,12 @@ ttrmwcib3 1, 10, 30
 ttrmwcib3 1, 16, 30
 ttrmwcib3 1, 18, 30
 
+# Each packer has its own L1 accumulation configuration word.
+ttrmwcib2 59, 32, 32
+ttrmwcib2 87, 0, 32
+ttrmwcib2 99, 32, 32
+ttrmwcib2 127, 0, 32
+
 #--- invalid.s
 # A threshold mode, the adjacent ALU control bits, and unrelated words stay out.
 ttrmwcib0 2, 8, 60
@@ -78,3 +90,6 @@ ttrmwcib1 0, 2, 7
 ttrmwcib1 0, 1, 3
 ttrmwcib3 1, 10, 62
 ttrmwcib3 1, 4, 30
+ttrmwcib2 58, 32, 32
+ttrmwcib2 87, 0, 33
+ttrmwcib2 127, 16, 32
