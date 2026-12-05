@@ -1620,6 +1620,13 @@ def TTRMWCIB2 : TensixOrdinaryInst<"RMWCIB2", 0xb5,
     "$cfgregaddr, $data, $mask",
     ["cfgregaddr", "data", "mask"],
     [223, 255, 255]> {
+  // PACK_L1_ACC is bit 21 of each packer's THCON configuration word.
+  let Predicates = [HasVendorXTTTensix];
+  let WormholeSupported = 1;
+  let WormholeFieldMaxima = [187, 255, 255];
+  let WormholeLogicalForms = !listconcat(
+      !foreach(reg, [59, 87, 99, 127], [reg, 0, 32]),
+      !foreach(reg, [59, 87, 99, 127], [reg, 32, 32]));
   bits<8> cfgregaddr;
   bits<8> data;
   bits<8> mask;
