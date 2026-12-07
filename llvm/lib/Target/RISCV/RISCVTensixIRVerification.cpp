@@ -1237,6 +1237,7 @@ llvm::verifyTensixSFPUFunction(Function &F, ScalarEvolution &SE,
       case Intrinsic::smin:
       case Intrinsic::umax:
       case Intrinsic::umin:
+      case Intrinsic::usub_sat:
         if (II->getType()->isIntegerTy(32))
           continue;
         break;
