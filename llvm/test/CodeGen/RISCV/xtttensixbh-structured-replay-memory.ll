@@ -1,3 +1,4 @@
+; RUN: llc -mtriple=riscv32 -mattr=+xtttensixbh -O2 -verify-machineinstrs -stop-after=machine-scheduler %s -o - | FileCheck %s --check-prefix=SCHED
 ; RUN: llc -mtriple=riscv32 -mattr=+xtttensixbh -O0 -verify-machineinstrs -stop-before=riscv-tensix-replay-template-prepare %s -o - | FileCheck %s --check-prefix=SELECT
 ; RUN: llc -mtriple=riscv32 -mattr=+xtttensixbh -O2 -verify-machineinstrs -stop-before=riscv-tensix-replay-template-prepare %s -o - | FileCheck %s --check-prefix=SELECT
 ; RUN: llc -mtriple=riscv32 -mattr=+xtttensixbh -O0 -verify-machineinstrs -stop-after=riscv-tensix-replay-template-prepare %s -o - | FileCheck %s --check-prefix=PREPARED
@@ -85,4 +86,24 @@ define void @record_and_execute_memory(ptr %p) "tensix-executor"="trisc1" {
   call void @llvm.tt.bh.replay.template.execute(i32 509)
   store volatile i32 43, ptr %p, align 4
   ret void
+}
+
+; The scheduler must keep unrelated virtual-register computations outside the
+; recording. Under register pressure a single such computation can introduce
+; a scalar spill between the issue words, invalidating the entire bundle.
+define i32 @record_surrounded_by_live_scalars(i32 %x, i32 %y) "tensix-executor"="trisc1" {
+; SCHED-LABEL: name: record_surrounded_by_live_scalars
+; SCHED: PseudoTTReplayTemplateBegin 0,
+; SCHED-NEXT: PseudoTTReplayTemplateWord 0,
+; SCHED-NEXT: PseudoTTReplayTemplateWord 0,
+; SCHED-NEXT: PseudoTTReplayTemplateEnd 0,
+  %a = add i32 %x, 5
+  %carry = icmp ult i32 %a, %x
+  %c = zext i1 %carry to i32
+  %sum = add i32 %y, %c
+  call void @llvm.tt.bh.replay.template.begin(i32 0, i32 0, i32 0, i32 0)
+  call void @llvm.tt.bh.sfpu.mov.all(i32 0, i32 1)
+  call void @llvm.tt.bh.sfpu.mov.all(i32 2, i32 5)
+  call void @llvm.tt.bh.replay.template.end(i32 0)
+  ret i32 %sum
 }
