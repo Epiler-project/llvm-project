@@ -71,6 +71,15 @@ namespace llvm::RISCV {
 
 } // end namespace llvm::RISCV
 
+bool RISCVInstrInfo::isSchedulingBoundary(const MachineInstr &MI,
+                                          const MachineBasicBlock *MBB,
+                                          const MachineFunction &MF) const {
+  if (MI.getOpcode() == RISCV::PseudoTTReplayTemplateBegin ||
+      MI.getOpcode() == RISCV::PseudoTTReplayTemplateEnd)
+    return true;
+  return TargetInstrInfo::isSchedulingBoundary(MI, MBB, MF);
+}
+
 RISCVInstrInfo::RISCVInstrInfo(const RISCVSubtarget &STI)
     : RISCVGenInstrInfo(STI, RegInfo, RISCV::ADJCALLSTACKDOWN,
                         RISCV::ADJCALLSTACKUP),
