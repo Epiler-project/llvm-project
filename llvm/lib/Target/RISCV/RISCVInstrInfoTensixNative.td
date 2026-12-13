@@ -1351,7 +1351,9 @@ def PseudoTTMVMULPort : TensixOrdinaryPort {
   let Predicates = [HasVendorXTTTensix];
 }
 def PseudoTTMVMULMop : TensixOrdinaryMop<
-    (ins uimm8:$slot, uimm32:$dst, uimm32:$addr_mode, uimm32:$instr_mod19, uimm32:$clear_dvalid)>;
+    (ins uimm8:$slot, uimm32:$dst, uimm32:$addr_mode, uimm32:$instr_mod19, uimm32:$clear_dvalid)> {
+  let Predicates = [HasVendorXTTTensix];
+}
 def TTMVMUL : TensixOrdinaryInst<"MVMUL", 0x26,
     (ins uimm32:$dst, uimm32:$addr_mode, uimm32:$instr_mod19, uimm32:$clear_dvalid),
     "$dst, $addr_mode, $instr_mod19, $clear_dvalid",
