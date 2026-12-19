@@ -7,6 +7,6 @@
 tx.lsu.dma.u2u.gs a0, a1, 0
 
 # Gather/scatter are selected by mnemonic suffixes, not extra operands.
-# CHECK: error: invalid operand for instruction
+# CHECK: error: unexpected extra operand for instruction
 # CHECK-NEXT: tx.lsu.dma.u2u a0, a1, 0, 1, 1
 tx.lsu.dma.u2u a0, a1, 0, 1, 1
