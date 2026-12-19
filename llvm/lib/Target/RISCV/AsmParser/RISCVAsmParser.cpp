@@ -36,6 +36,7 @@
 #include "llvm/MC/MCSubtargetInfo.h"
 #include "llvm/MC/MCValue.h"
 #include "llvm/MC/TargetRegistry.h"
+#include "llvm/Support/Alignment.h"
 #include "llvm/Support/Casting.h"
 #include "llvm/Support/Compiler.h"
 #include "llvm/Support/Debug.h"
@@ -717,6 +718,12 @@ public:
     // 'la imm' supports constant immediates only.
     return IsConstantImm &&
            (isRV64Expr() || (isInt<32>(Imm) || isUInt<32>(Imm)));
+  }
+
+  bool isRVTSFUOp() const {
+    return isUImmPred([](int64_t Imm) {
+      return (Imm >= 0 && Imm <= 5) || Imm == 32 || Imm == 33;
+    });
   }
 
   template <unsigned N> bool isUImm() const {
@@ -1471,6 +1478,8 @@ std::string RISCVAsmParser::getCustomOperandDiag(unsigned MatchError) {
   case Match_InvalidUImm9Lsb000:
     return Range(0, (1 << 9) - 8,
                  "immediate must be a multiple of 8 bytes in the range");
+  case Match_InvalidSImm8:
+    return Range(-128, 127);
   case Match_InvalidSImm8PLI_B:
     return Range(-(1 << 7), (1 << 8) - 1);
   case Match_InvalidSImm10:
@@ -3506,7 +3515,10 @@ void RISCVAsmParser::emitToStreamer(MCStreamer &S, const MCInst &Inst) {
     Res = RISCVRVC::compress(CInst, Inst, STI);
   if (Res)
     ++RISCVNumInstrsCompressed;
-  S.emitInstruction((Res ? CInst : Inst), STI);
+  const MCInst &Emitted = Res ? CInst : Inst;
+  if (RISCVII::requires64BitAlignment(MII.get(Emitted.getOpcode()).TSFlags))
+    S.emitCodeAlignment(Align(8), STI);
+  S.emitInstruction(Emitted, STI);
 }
 
 void RISCVAsmParser::emitLoadImm(MCRegister DestReg, int64_t Value,
