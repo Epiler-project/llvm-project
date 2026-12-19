@@ -2001,6 +2001,59 @@ def HasCheriot
     : Predicate<"Subtarget->hasVendorXCheriot()">,
       AssemblerPredicate<(all_of FeatureVendorXCheriot), "'XCheriot' (CHERIoT Extension)">;
 
+// Dayan RVTNG v2 TX Extensions
+//
+// Use RISCVExtension so TargetParser and Clang's RISC-V frontend recognize
+// +tx* / +ztx* via RISCVISAInfo::parseFeatures. Keep both tx* and ztx*
+// spellings accepted in -mattr/-target-feature and -march.
+def FeatureVendorTXBase
+    : RISCVExtension<1, 0, "Dayan base instructions", [], "HasTXBase">;
+def FeatureVendorTXLSU
+    : RISCVExtension<1, 0, "Dayan LSU instructions", [], "HasTXLSU">;
+def FeatureVendorTXMat
+    : RISCVExtension<1, 0, "Dayan MAT instructions", [], "HasTXMat">;
+def FeatureVendorTXVec
+    : RISCVExtension<1, 0, "Dayan VEC instructions", [], "HasTXVec">;
+def FeatureVendorTXMacro
+    : RISCVExtension<1, 0, "Dayan MACRO instructions", [], "HasTXMacro">;
+
+// Spec-aligned aliases.
+def FeatureVendorZTXBase
+    : RISCVExtension<1, 0, "Dayan base instructions (spec alias)", [], "HasZTXBase">;
+def FeatureVendorZTXLSU
+    : RISCVExtension<1, 0, "Dayan LSU instructions (spec alias)", [], "HasZTXLSU">;
+def FeatureVendorZTXMat
+    : RISCVExtension<1, 0, "Dayan MAT instructions (spec alias)", [], "HasZTXMat">;
+def FeatureVendorZTXVec
+    : RISCVExtension<1, 0, "Dayan VEC instructions (spec alias)", [], "HasZTXVec">;
+def FeatureVendorZTXMacro
+    : RISCVExtension<1, 0, "Dayan MACRO instructions (spec alias)", [], "HasZTXMacro">;
+
+def HasTXBaseOrZTXBase
+    : Predicate<"Subtarget->hasTXBase() || Subtarget->hasZTXBase()">,
+      AssemblerPredicate<(any_of FeatureVendorTXBase, FeatureVendorZTXBase),
+                         "'txbase' or 'ztxbase' (Dayan base instructions)">;
+
+def HasTXLSUOrZTXLSU
+    : Predicate<"Subtarget->hasTXLSU() || Subtarget->hasZTXLSU()">,
+      AssemblerPredicate<(any_of FeatureVendorTXLSU, FeatureVendorZTXLSU),
+                         "'txlsu' or 'ztxlsu' (Dayan LSU instructions)">;
+
+def HasTXMatOrZTXMat
+    : Predicate<"Subtarget->hasTXMat() || Subtarget->hasZTXMat()">,
+      AssemblerPredicate<(any_of FeatureVendorTXMat, FeatureVendorZTXMat),
+                         "'txmat' or 'ztxmat' (Dayan MAT instructions)">;
+
+def HasTXVecOrZTXVec
+    : Predicate<"Subtarget->hasTXVec() || Subtarget->hasZTXVec()">,
+      AssemblerPredicate<(any_of FeatureVendorTXVec, FeatureVendorZTXVec),
+                         "'txvec' or 'ztxvec' (Dayan VEC instructions)">;
+
+def HasTXMacroOrZTXMacro
+    : Predicate<"Subtarget->hasTXMacro() || Subtarget->hasZTXMacro()">,
+      AssemblerPredicate<(any_of FeatureVendorTXMacro, FeatureVendorZTXMacro),
+                         "'txmacro' or 'ztxmacro' (Dayan MACRO instructions)">;
+
 //===----------------------------------------------------------------------===//
 // LLVM specific features and extensions
 //===----------------------------------------------------------------------===//

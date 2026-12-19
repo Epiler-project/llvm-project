@@ -301,6 +301,10 @@ class RVInstCommon<dag outs, dag ins, string opcodestr, string argstr,
   // SMT VDOTII register class constraint.
   RISCVSMTConstraint SMTConstraint = NoSMTConstraint;
   let TSFlags{32} = SMTConstraint.Value;
+
+  // RVT 64-bit instructions (opcode 0111111) must be 8-byte aligned.
+  bit Requires64BitAlignment = 0;
+  let TSFlags{33} = Requires64BitAlignment;
 }
 
 class RVInst<dag outs, dag ins, string opcodestr, string argstr,

@@ -13865,6 +13865,12 @@ def warn_riscv_attribute_interrupt_duplicate_type : Warning<
 def err_riscv_attribute_interrupt_invalid_combination : Error<
   "RISC-V 'interrupt' attribute contains invalid combination of interrupt types">;
 def err_riscv_builtin_invalid_twiden : Error<"RISC-V XSfmm twiden must be 1, 2 or 4">;
+def err_riscv_npu_uram_address_out_of_range : Error<
+  "NPU URAM pointer address %0 is outside the valid range [0, %1]">;
+def err_npu_invalid_pointer_address_space : Error<
+  "invalid pointer address space for %q0, expected %1">;
+def err_npu_ptr_as_arg_count : Error<
+  "'npu_ptr_as' attribute has %0 entries but %1 has %2 parameter%s2">;
 
 def err_std_source_location_impl_not_found : Error<
   "'std::source_location::__impl' was not found; it must be defined before '__builtin_source_location' is called">;
