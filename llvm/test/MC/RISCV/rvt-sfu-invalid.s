@@ -18,5 +18,5 @@ tx.vec.v.float32.sfu 2, 0, 0
 tx.vec.v.float32.sfu 0, 32, 0
 # CHECK: error: immediate must be an integer in the range [0, 7]
 tx.macro.sfu.log2 a0, a1, 8
-# CHECK: error: invalid operand for instruction
+# CHECK: error: register must be a GPR
 tx.macro.sfu.exp2 3, a1, 0
