@@ -1,0 +1,970 @@
+From c671f2d90ca9a3d70a9f00d66074ef65050380ee Mon Sep 17 00:00:00 2001
+From: Shihao Gao <1574987177@qq.com>
+Date: Wed, 2 Dec 2026 11:42:50 +0000
+Subject: [PATCH 3/3] [core/codegen-and-mlir-hooks] RegAllocFast BUNDLE fix,
+ copyImplicitOps, PreserveIterations, X86 C++20 unwind fix, Zaamo, and minimal
+ MLIR hooks
+
+---
+ .../llvm/Analysis/TargetTransformInfo.h       |   4 +
+ llvm/lib/CodeGen/RegAllocFast.cpp             |  16 +-
+ llvm/lib/Target/RISCV/RISCVISelLowering.cpp   |  35 +++
+ llvm/lib/Target/RISCV/RISCVInstrInfo.cpp      |   1 +
+ llvm/lib/Target/RISCV/RISCVInstrInfoA.td      |   8 +-
+ llvm/lib/Target/X86/X86WinEHUnwindV2.cpp      |   2 +-
+ llvm/lib/Transforms/Scalar/LoopFuse.cpp       |   3 +-
+ .../Scalar/LoopUnrollAndJamPass.cpp           |   2 +
+ llvm/lib/Transforms/Scalar/LoopUnrollPass.cpp |   2 +
+ .../Scalar/LowerMatrixIntrinsics.cpp          |  14 +-
+ .../RISCV/rvv/fast-ra-tied-undef-subreg.mir   |  72 +++++
+ .../RISCV/rvv/verify-vl-physical-register.mir |  25 ++
+ .../CodeGen/RISCV/zaamo-only-legalization.ll  | 157 +++++++++++
+ .../CodeGen/RISCV/zaamo-only-native-amo.ll    | 266 ++++++++++++++++++
+ .../AffineToStandard/AffineToStandard.cpp     |  29 +-
+ .../LLVMIR/LLVMToLLVMIRTranslation.cpp        |  11 +-
+ mlir/test/Dialect/LLVMIR/call-intrin.mlir     |  54 ++++
+ 17 files changed, 685 insertions(+), 16 deletions(-)
+ create mode 100644 llvm/test/CodeGen/RISCV/rvv/fast-ra-tied-undef-subreg.mir
+ create mode 100644 llvm/test/CodeGen/RISCV/rvv/verify-vl-physical-register.mir
+ create mode 100644 llvm/test/CodeGen/RISCV/zaamo-only-legalization.ll
+ create mode 100644 llvm/test/CodeGen/RISCV/zaamo-only-native-amo.ll
+
+diff --git a/llvm/include/llvm/Analysis/TargetTransformInfo.h b/llvm/include/llvm/Analysis/TargetTransformInfo.h
+index 8fffd63d245c..26fba091c462 100644
+--- a/llvm/include/llvm/Analysis/TargetTransformInfo.h
++++ b/llvm/include/llvm/Analysis/TargetTransformInfo.h
+@@ -684,6 +684,10 @@ public:
+ 
+   /// Parameters that control the generic loop unrolling transformation.
+   struct UnrollingPreferences {
++    /// Target contract forbids duplicating loop iterations, including peeling
++    /// and unroll-and-jam. Unlike profitability thresholds, this restriction
++    /// cannot be overridden by loop hints or command-line tuning options.
++    bool PreserveIterations = false;
+     /// The cost threshold for the unrolled loop. Should be relative to the
+     /// getInstructionCost values returned by this API, and the expectation is
+     /// that the unrolled loop's instructions when run through that interface
+diff --git a/llvm/lib/CodeGen/RegAllocFast.cpp b/llvm/lib/CodeGen/RegAllocFast.cpp
+index 3f1fabe2ef0f..214a4a497dd5 100644
+--- a/llvm/lib/CodeGen/RegAllocFast.cpp
++++ b/llvm/lib/CodeGen/RegAllocFast.cpp
+@@ -1459,10 +1459,18 @@ void RegAllocFastImpl::setPhysReg(MachineOperand &MO,
+     MO.setSubReg(0);
+ 
+   // A kill flag implies killing the full register, and a <def,read-undef> of
+-  // a sub-register requires an implicit def of the full register.
++  // a sub-register requires an implicit def of the full register. An undef
++  // subregister def can also be tied to a real read after coalescing; in that
++  // case the tied use must retain its assignment.
++  MachineInstr &OperandMI = *MO.getParent();
++  bool TiedToRead =
++      MO.isDef() && MO.isTied() &&
++      !OperandMI
++           .getOperand(OperandMI.findTiedOperandIdx(OperandMI.getOperandNo(&MO)))
++           .isUndef();
+   if (MO.isKill())
+     PendingImplicitOps.emplace_back(PhysReg, ImplicitKill);
+-  else if (MO.isDef() && MO.isUndef())
++  else if (MO.isDef() && MO.isUndef() && !TiedToRead)
+     PendingImplicitOps.emplace_back(PhysReg,
+                                     MO.isDead() ? ImplicitDead : ImplicitDef);
+ }
+@@ -1948,6 +1956,10 @@ void RegAllocFastImpl::handleBundle(MachineInstr &MI) {
+       assert(DI != BundleVirtRegsMap.end() && "Unassigned virtual register");
+ 
+       setPhysReg(MO, DI->second);
++      // Bundled instructions are not visited by allocateInstruction(), which
++      // normally clears the subregister marker left on physical defs.
++      if (MO.isDef())
++        MO.setSubReg(0);
+     }
+ 
+     ++BundledMI;
+diff --git a/llvm/lib/Target/RISCV/RISCVISelLowering.cpp b/llvm/lib/Target/RISCV/RISCVISelLowering.cpp
+index cba289900f30..ba5482160e30 100644
+--- a/llvm/lib/Target/RISCV/RISCVISelLowering.cpp
++++ b/llvm/lib/Target/RISCV/RISCVISelLowering.cpp
+@@ -901,6 +901,10 @@ RISCVTargetLowering::RISCVTargetLowering(const TargetMachine &TM,
+       setMinCmpXchgSizeInBits(8);
+     else
+       setMinCmpXchgSizeInBits(32);
++  } else if (Subtarget.hasStdExtZaamo()) {
++    // Keep native-width AMOs and aligned loads/stores through AtomicExpandPass
++    // without requiring LR/SC. Unsupported RMW/CAS forms use DAG libcalls.
++    setMaxAtomicSizeInBitsSupported(Subtarget.getXLen());
+   } else if (Subtarget.hasForcedAtomics()) {
+     setMaxAtomicSizeInBitsSupported(Subtarget.getXLen());
+   } else {
+@@ -1886,6 +1890,26 @@ RISCVTargetLowering::RISCVTargetLowering(const TargetMachine &TM,
+     setOperationAction(ISD::ATOMIC_LOAD_SUB,
+                        {MVT::i8, MVT::i16, MVT::i32, XLenVT}, Expand);
+ 
++  if (Subtarget.hasStdExtZaamo() && !Subtarget.hasStdExtZalrsc()) {
++    // LegalizeDAG queries atomic RMW/CAS actions using the memory VT rather
++    // than the promoted result VT. Keep native-width AMOs legal while lowering
++    // unsupported subword/CAS/NAND forms directly to libcalls without LR/SC.
++    if (!Subtarget.hasStdExtZabha())
++      setOperationAction(
++          {ISD::ATOMIC_SWAP, ISD::ATOMIC_LOAD_ADD, ISD::ATOMIC_LOAD_AND,
++           ISD::ATOMIC_LOAD_OR, ISD::ATOMIC_LOAD_XOR, ISD::ATOMIC_LOAD_MIN,
++           ISD::ATOMIC_LOAD_MAX, ISD::ATOMIC_LOAD_UMIN, ISD::ATOMIC_LOAD_UMAX,
++           ISD::ATOMIC_CMP_SWAP},
++          {MVT::i8, MVT::i16}, LibCall);
++    if (!Subtarget.hasStdExtZacas())
++      setOperationAction(ISD::ATOMIC_CMP_SWAP,
++                         {MVT::i8, MVT::i16, MVT::i32, XLenVT}, LibCall);
++    // With Zacas, AtomicExpand has already formed a CAS loop where legal.
++    // There is no native NAND instruction for a remaining atomic NAND.
++    setOperationAction(ISD::ATOMIC_LOAD_NAND,
++                       {MVT::i8, MVT::i16, MVT::i32, XLenVT}, LibCall);
++  }
++
+   if (Subtarget.hasForcedAtomics()) {
+     // Force __sync libcalls to be emitted for atomic rmw/cas operations.
+     setOperationAction(
+@@ -30585,6 +30609,12 @@ RISCVTargetLowering::shouldExpandAtomicRMWInIR(const AtomicRMWInst *AI) const {
+     return AtomicExpansionKind::None;
+ 
+   unsigned Size = AI->getType()->getPrimitiveSizeInBits();
++  if (!Subtarget.hasStdExtZalrsc() &&
++      ((Size < 32 && !Subtarget.hasStdExtZabha()) ||
++       (AI->getOperation() == AtomicRMWInst::Nand &&
++        !Subtarget.hasStdExtZacas())))
++    return AtomicExpansionKind::None;
++
+   if (AI->getOperation() == AtomicRMWInst::Nand) {
+     if (Subtarget.hasStdExtZacas() &&
+         (Size >= 32 || Subtarget.hasStdExtZabha()))
+@@ -30690,6 +30720,11 @@ RISCVTargetLowering::shouldExpandAtomicCmpXchgInIR(
+     return AtomicExpansionKind::None;
+ 
+   unsigned Size = CI->getCompareOperand()->getType()->getPrimitiveSizeInBits();
++  if (!Subtarget.hasStdExtZalrsc() &&
++      (!Subtarget.hasStdExtZacas() ||
++       (Size < 32 && !Subtarget.hasStdExtZabha())))
++    return AtomicExpansionKind::None;
++
+   if (!(Subtarget.hasStdExtZabha() && Subtarget.hasStdExtZacas()) &&
+       (Size == 8 || Size == 16))
+     return AtomicExpansionKind::MaskedIntrinsic;
+diff --git a/llvm/lib/Target/RISCV/RISCVInstrInfo.cpp b/llvm/lib/Target/RISCV/RISCVInstrInfo.cpp
+index 28095929d69e..2a359f9d6108 100644
+--- a/llvm/lib/Target/RISCV/RISCVInstrInfo.cpp
++++ b/llvm/lib/Target/RISCV/RISCVInstrInfo.cpp
+@@ -3495,6 +3495,7 @@ MachineInstr *RISCVInstrInfo::emitLdStWithAddr(MachineInstr &MemI,
+       .addReg(MemI.getOperand(0).getReg(), getDefRegState(MemI.mayLoad()))
+       .addReg(AM.BaseReg)
+       .addImm(AM.Displacement)
++      .copyImplicitOps(MemI)
+       .setMemRefs(MemI.memoperands())
+       .setMIFlags(MemI.getFlags());
+ }
+diff --git a/llvm/lib/Target/RISCV/RISCVInstrInfoA.td b/llvm/lib/Target/RISCV/RISCVInstrInfoA.td
+index f5fd9acd8b30..cec6f0e6f6c0 100644
+--- a/llvm/lib/Target/RISCV/RISCVInstrInfoA.td
++++ b/llvm/lib/Target/RISCV/RISCVInstrInfoA.td
+@@ -166,8 +166,8 @@ class seq_cst_store<PatFrag base>
+ }
+ } // IsAtomic = 1
+ 
+-// Atomic load/store are available under +zalrsc (thus also +a) and
+-// +force-atomics.  Fences will be inserted for atomic load/stores according to
++// Atomic load/store are available under +zalrsc (thus also +a), +zaamo and
++// +forced-atomics. Fences will be inserted for atomic load/stores according to
+ // the logic in RISCVTargetLowering::{emitLeadingFence,emitTrailingFence}.
+ // The normal loads/stores are relaxed (unordered) loads/stores that don't have
+ // any ordering. This is necessary because AtomicExpandPass has added fences to
+@@ -202,7 +202,7 @@ class PatAMO<SDPatternOperator OpNode, RVInst Inst, ValueType vt = XLenVT>
+ 
+ multiclass AMOPat<string AtomicOp, string BaseInst, ValueType vt = XLenVT,
+                   list<Predicate> ExtraPreds = []> {
+-let Predicates = !listconcat([HasStdExtA, NoStdExtZtso], ExtraPreds) in {
++let Predicates = !listconcat([HasStdExtZaamo, NoStdExtZtso], ExtraPreds) in {
+   def : PatAMO<!cast<PatFrag>(AtomicOp#"_monotonic"),
+                !cast<RVInst>(BaseInst), vt>;
+   def : PatAMO<!cast<PatFrag>(AtomicOp#"_acquire"),
+@@ -214,7 +214,7 @@ let Predicates = !listconcat([HasStdExtA, NoStdExtZtso], ExtraPreds) in {
+   def : PatAMO<!cast<PatFrag>(AtomicOp#"_seq_cst"),
+                !cast<RVInst>(BaseInst#"_AQRL"), vt>;
+ }
+-let Predicates = !listconcat([HasStdExtA, HasStdExtZtso], ExtraPreds) in {
++let Predicates = !listconcat([HasStdExtZaamo, HasStdExtZtso], ExtraPreds) in {
+   def : PatAMO<!cast<PatFrag>(AtomicOp#"_monotonic"),
+                !cast<RVInst>(BaseInst), vt>;
+   def : PatAMO<!cast<PatFrag>(AtomicOp#"_acquire"),
+diff --git a/llvm/lib/Target/X86/X86WinEHUnwindV2.cpp b/llvm/lib/Target/X86/X86WinEHUnwindV2.cpp
+index e85b9c4e07a8..51e546564999 100644
+--- a/llvm/lib/Target/X86/X86WinEHUnwindV2.cpp
++++ b/llvm/lib/Target/X86/X86WinEHUnwindV2.cpp
+@@ -285,7 +285,7 @@ runAnalysisOnFuncOrFunclet(MachineFunction &MF, MachineFunction::iterator &Iter,
+         if (State == FunctionState::InEpilog) {
+           Register Reg = MI.getOperand(0).getReg();
+           if (HasStackAlloc && (PoppedRegCount == 0) &&
+-              !llvm::is_contained(PushedRegs, Reg)) {
++              !llvm::is_contained(PushedRegs, Reg.id())) {
+             // If this is a pop that doesn't correspond to the set of pushed
+             // registers, then assume it was used to adjust the stack pointer.
+             HasStackDealloc = true;
+diff --git a/llvm/lib/Transforms/Scalar/LoopFuse.cpp b/llvm/lib/Transforms/Scalar/LoopFuse.cpp
+index 8093944726c0..e968a272031a 100644
+--- a/llvm/lib/Transforms/Scalar/LoopFuse.cpp
++++ b/llvm/lib/Transforms/Scalar/LoopFuse.cpp
+@@ -161,7 +161,8 @@ struct FusionCandidate {
+       : Preheader(L->getLoopPreheader()), Header(L->getHeader()),
+         ExitingBlock(L->getExitingBlock()), ExitBlock(L->getExitBlock()),
+         Latch(L->getLoopLatch()), L(L), Valid(true),
+-        GuardBranch(L->getLoopGuardBranch()), PP(PP), AbleToPeel(canPeel(L)),
++        GuardBranch(L->getLoopGuardBranch()), PP(PP),
++        AbleToPeel(PP.AllowPeeling && canPeel(L)),
+         Peeled(false), DT(DT), PDT(PDT), ORE(ORE) {
+ 
+     // Walk over all blocks in the loop and check for conditions that may
+diff --git a/llvm/lib/Transforms/Scalar/LoopUnrollAndJamPass.cpp b/llvm/lib/Transforms/Scalar/LoopUnrollAndJamPass.cpp
+index d92df147a0fa..b8a555bfaa95 100644
+--- a/llvm/lib/Transforms/Scalar/LoopUnrollAndJamPass.cpp
++++ b/llvm/lib/Transforms/Scalar/LoopUnrollAndJamPass.cpp
+@@ -252,6 +252,8 @@ tryToUnrollAndJamLoop(Loop *L, DominatorTree &DT, LoopInfo *LI,
+   TargetTransformInfo::UnrollingPreferences UP = gatherUnrollingPreferences(
+       L, SE, TTI, nullptr, nullptr, ORE, OptLevel, std::nullopt, std::nullopt,
+       std::nullopt, std::nullopt, std::nullopt);
++  if (UP.PreserveIterations)
++    return LoopUnrollResult::Unmodified;
+   TargetTransformInfo::PeelingPreferences PP =
+       gatherPeelingPreferences(L, SE, TTI, std::nullopt, std::nullopt);
+ 
+diff --git a/llvm/lib/Transforms/Scalar/LoopUnrollPass.cpp b/llvm/lib/Transforms/Scalar/LoopUnrollPass.cpp
+index a28960f9518f..0905f1b94419 100644
+--- a/llvm/lib/Transforms/Scalar/LoopUnrollPass.cpp
++++ b/llvm/lib/Transforms/Scalar/LoopUnrollPass.cpp
+@@ -1175,6 +1175,8 @@ tryToUnrollLoop(Loop *L, DominatorTree &DT, LoopInfo *LI, ScalarEvolution &SE,
+       L, SE, TTI, BFI, PSI, ORE, OptLevel, ProvidedThreshold,
+       ProvidedAllowPartial, ProvidedRuntime, ProvidedUpperBound,
+       ProvidedFullUnrollMaxCount);
++  if (UP.PreserveIterations)
++    return LoopUnrollResult::Unmodified;
+   TargetTransformInfo::PeelingPreferences PP = gatherPeelingPreferences(
+       L, SE, TTI, ProvidedAllowPeeling, ProvidedAllowProfileBasedPeeling, true);
+ 
+diff --git a/llvm/lib/Transforms/Scalar/LowerMatrixIntrinsics.cpp b/llvm/lib/Transforms/Scalar/LowerMatrixIntrinsics.cpp
+index 5fd0c17162ae..139a18195d3f 100644
+--- a/llvm/lib/Transforms/Scalar/LowerMatrixIntrinsics.cpp
++++ b/llvm/lib/Transforms/Scalar/LowerMatrixIntrinsics.cpp
+@@ -338,15 +338,21 @@ class LowerMatrixIntrinsics {
+   /// required to lower a matrix operation.
+   struct OpInfoTy {
+     /// Number of stores emitted to generate this matrix.
+-    unsigned NumStores = 0;
++    unsigned NumStores;
+     /// Number of loads emitted to generate this matrix.
+-    unsigned NumLoads = 0;
++    unsigned NumLoads;
+     /// Number of compute operations emitted to generate this matrix.
+-    unsigned NumComputeOps = 0;
++    unsigned NumComputeOps;
+     /// Most of the time transposes can be fused with matrix multiplies or can
+     /// be folded away via algebraic simplifications.  This is the number of
+     /// transposes that we failed to make "free" via such optimizations.
+-    unsigned NumExposedTransposes = 0;
++    unsigned NumExposedTransposes;
++
++    OpInfoTy(unsigned NumStores = 0, unsigned NumLoads = 0,
++             unsigned NumComputeOps = 0, unsigned NumExposedTransposes = 0)
++        : NumStores(NumStores), NumLoads(NumLoads),
++          NumComputeOps(NumComputeOps),
++          NumExposedTransposes(NumExposedTransposes) {}
+ 
+     OpInfoTy &operator+=(const OpInfoTy &RHS) {
+       NumStores += RHS.NumStores;
+diff --git a/llvm/test/CodeGen/RISCV/rvv/fast-ra-tied-undef-subreg.mir b/llvm/test/CodeGen/RISCV/rvv/fast-ra-tied-undef-subreg.mir
+new file mode 100644
+index 000000000000..22112f9aa33d
+--- /dev/null
++++ b/llvm/test/CodeGen/RISCV/rvv/fast-ra-tied-undef-subreg.mir
+@@ -0,0 +1,72 @@
++# RUN: llc -mtriple=riscv64 -mattr=+v -O0 -run-pass=regallocfast -verify-machineinstrs %s -o - | FileCheck %s
++
++# Coalescing can leave an undef subregister def tied to a real old-value use.
++# FastRA must keep that use's allocation while rewriting the def.
++---
++name: real_tied_subreg
++tracksRegLiveness: true
++body: |
++  bb.0:
++    liveins: $v8
++    ; CHECK-LABEL: name: real_tied_subreg
++    ; CHECK: undef renamable $v[[COPY_BASE:[0-9]+]] = COPY killed $v8, implicit-def $v[[COPY_BASE]]m4
++    ; CHECK: undef early-clobber renamable $[[PAIR:v[0-9]+m2]] = PseudoVSLIDEUP_VI_M2 renamable $[[PAIR]],
++    undef %0.sub_vrm1_0:vrm4 = COPY $v8
++    %1:vrm2 = IMPLICIT_DEF
++    %2:gprnox0 = ADDI $x0, 32
++    undef early-clobber %0.sub_vrm2_0:vrm4 = PseudoVSLIDEUP_VI_M2 %0.sub_vrm2_0, %1, 16, %2, 3, 1
++    $v8m4 = COPY %0
++    PseudoRET implicit $v8m4
++...
++
++# An undef tied use inside a bundle still defines the containing group.
++---
++name: bundled_undef_tied_subreg
++tracksRegLiveness: true
++body: |
++  bb.0:
++    ; CHECK-LABEL: name: bundled_undef_tied_subreg
++    ; CHECK: BUNDLE {{.*}}implicit-def renamable $v[[BUNDLE_NUM:[0-9]+]]m4
++    ; CHECK: PseudoVMV_V_I_M2 undef renamable $v[[BUNDLE_NUM]]m2, 0,
++    %0:gprnox0 = ADDI $x0, 32
++    BUNDLE implicit %0, implicit-def %1 {
++      undef %1.sub_vrm2_0:vrm4 = PseudoVMV_V_I_M2 undef %1.sub_vrm2_0, 0, %0, 3, 0
++    }
++    $v8m4 = COPY %1
++    PseudoRET implicit $v8m4
++...
++
++# With an undef tied use there is no old value to preserve, so the full-group
++# implicit def is still needed.
++---
++name: undef_tied_subreg
++tracksRegLiveness: true
++body: |
++  bb.0:
++    ; CHECK-LABEL: name: undef_tied_subreg
++    ; CHECK: PseudoVMV_V_I_M2 undef renamable $v[[PAIR_NUM:[0-9]+]]m2, 0, {{.*}}implicit-def $v[[PAIR_NUM]]m4
++    %0:gprnox0 = ADDI $x0, 32
++    undef %1.sub_vrm2_0:vrm4 = PseudoVMV_V_I_M2 undef %1.sub_vrm2_0, 0, %0, 3, 0
++    $v8m4 = COPY %1
++    PseudoRET implicit $v8m4
++...
++
++# The tied operand lives on an instruction inside the bundle, not on its header.
++---
++name: bundled_real_tied_subreg
++tracksRegLiveness: true
++body: |
++  bb.0:
++    liveins: $v8
++    ; CHECK-LABEL: name: bundled_real_tied_subreg
++    ; CHECK: BUNDLE
++    ; CHECK: undef early-clobber renamable $[[BUNDLE_PAIR:v[0-9]+m2]] = PseudoVSLIDEUP_VI_M2 renamable $[[BUNDLE_PAIR]],
++    undef %0.sub_vrm1_0:vrm4 = COPY $v8
++    %1:vrm2 = IMPLICIT_DEF
++    %2:gprnox0 = ADDI $x0, 32
++    %0:vrm4 = BUNDLE implicit %0, implicit %1, implicit %2 {
++      undef early-clobber %0.sub_vrm2_0:vrm4 = PseudoVSLIDEUP_VI_M2 %0.sub_vrm2_0, %1, 16, %2, 3, 1
++    }
++    $v8m4 = COPY %0
++    PseudoRET implicit $v8m4
++...
+diff --git a/llvm/test/CodeGen/RISCV/rvv/verify-vl-physical-register.mir b/llvm/test/CodeGen/RISCV/rvv/verify-vl-physical-register.mir
+new file mode 100644
+index 000000000000..1176969ad376
+--- /dev/null
++++ b/llvm/test/CodeGen/RISCV/rvv/verify-vl-physical-register.mir
+@@ -0,0 +1,25 @@
++# RUN: split-file %s %t
++# RUN: not --crash llc -mtriple=riscv64 -mattr=+v -run-pass=none -verify-machineinstrs %t/x0.mir -o - 2>&1 | FileCheck %s --check-prefix=BAD-VL
++# RUN: not --crash llc -mtriple=riscv64 -mattr=+v -run-pass=none -verify-machineinstrs %t/vector.mir -o - 2>&1 | FileCheck %s --check-prefix=BAD-VL
++# BAD-VL: Bad machine code: Invalid register class for VL operand
++
++# A post-RA VL operand must be a nonzero GPR, not just any physical register.
++#--- x0.mir
++---
++name: invalid_vl_x0
++tracksRegLiveness: true
++body: |
++  bb.0:
++    undef $v8m2 = PseudoVMV_V_I_M2 undef $v8m2, 0, $x0, 3, 0, implicit-def $v8m4
++    PseudoRET implicit $v8m4
++...
++
++#--- vector.mir
++---
++name: invalid_vl_vector
++tracksRegLiveness: true
++body: |
++  bb.0:
++    undef $v8m2 = PseudoVMV_V_I_M2 undef $v8m2, 0, $v10, 3, 0, implicit-def $v8m4
++    PseudoRET implicit $v8m4
++...
+diff --git a/llvm/test/CodeGen/RISCV/zaamo-only-legalization.ll b/llvm/test/CodeGen/RISCV/zaamo-only-legalization.ll
+new file mode 100644
+index 000000000000..e8315d078cbb
+--- /dev/null
++++ b/llvm/test/CodeGen/RISCV/zaamo-only-legalization.ll
+@@ -0,0 +1,157 @@
++; Zaamo-only support must not make unsupported atomics reach instruction
++; selection or create malformed masked LR/SC intrinsic calls. Native load/store
++; and AMO operations retain their ordering; unsupported RMW/CAS use the generic
++; LLVM atomic library ABI. This does not add that ABI to a device firmware.
++;
++; RUN: split-file %s %t
++; RUN: llc -mtriple=riscv32 -mattr=+zaamo,-zalrsc -verify-machineinstrs %t/load-store.ll -o - | FileCheck %s --check-prefix=MEM
++; RUN: llc -mtriple=riscv64 -mattr=+zaamo,-zalrsc -verify-machineinstrs %t/load-store.ll -o - | FileCheck %s --check-prefix=MEM
++; RUN: llc -mtriple=riscv64 -mattr=+zaamo,-zalrsc -verify-machineinstrs %t/double.ll -o - | FileCheck %s --check-prefix=DOUBLE
++; RUN: llc -mtriple=riscv32 -mattr=+zaamo,-zalrsc,-zacas -verify-machineinstrs %t/rmw-cas.ll -o - | FileCheck %s --check-prefixes=COMMON,LIB --implicit-check-not=lr. --implicit-check-not=sc.
++; RUN: llc -mtriple=riscv64 -mattr=+zaamo,-zalrsc,-zacas -verify-machineinstrs %t/rmw-cas.ll -o - | FileCheck %s --check-prefixes=COMMON,LIB --implicit-check-not=lr. --implicit-check-not=sc.
++; RUN: llc -mtriple=riscv32 -mattr=+a -verify-machineinstrs %t/rmw-cas.ll -o - | FileCheck %s --check-prefixes=COMMON,LRSC --implicit-check-not=__sync --implicit-check-not=__atomic
++; RUN: llc -mtriple=riscv64 -mattr=+a -verify-machineinstrs %t/rmw-cas.ll -o - | FileCheck %s --check-prefixes=COMMON,LRSC --implicit-check-not=__sync --implicit-check-not=__atomic
++; RUN: llc -mtriple=riscv32 -mattr=+zalrsc,-zaamo -verify-machineinstrs %t/rmw-cas.ll -o - | FileCheck %s --check-prefixes=COMMON,LRSC --implicit-check-not=__sync --implicit-check-not=__atomic
++; RUN: llc -mtriple=riscv64 -mattr=+zaamo,+zacas,-zalrsc -verify-machineinstrs %t/zacas.ll -o - | FileCheck %s --check-prefix=ZACAS --implicit-check-not=__sync --implicit-check-not=__atomic --implicit-check-not=lr. --implicit-check-not=sc.
++
++;--- load-store.ll
++; MEM-LABEL: load8:
++; MEM: fence rw, rw
++; MEM: lb a0, 0(a0)
++; MEM: fence r, rw
++; MEM: ret
++define i8 @load8(ptr %p) {
++  %v = load atomic i8, ptr %p seq_cst, align 1
++  ret i8 %v
++}
++
++; MEM-LABEL: load16:
++; MEM: lh a0, 0(a0)
++; MEM: fence r, rw
++; MEM: ret
++define i16 @load16(ptr %p) {
++  %v = load atomic i16, ptr %p acquire, align 2
++  ret i16 %v
++}
++
++; MEM-LABEL: load32:
++; MEM: lw a0, 0(a0)
++; MEM: ret
++define i32 @load32(ptr %p) {
++  %v = load atomic i32, ptr %p monotonic, align 4
++  ret i32 %v
++}
++
++; MEM-LABEL: store8:
++; MEM: fence rw, w
++; MEM: sb a1, 0(a0)
++; MEM: ret
++define void @store8(ptr %p, i8 %v) {
++  store atomic i8 %v, ptr %p release, align 1
++  ret void
++}
++
++; MEM-LABEL: store16:
++; MEM: fence rw, w
++; MEM: sh a1, 0(a0)
++; MEM: ret
++define void @store16(ptr %p, i16 %v) {
++  store atomic i16 %v, ptr %p seq_cst, align 2
++  ret void
++}
++
++; MEM-LABEL: store32:
++; MEM: sw a1, 0(a0)
++; MEM: ret
++define void @store32(ptr %p, i32 %v) {
++  store atomic i32 %v, ptr %p monotonic, align 4
++  ret void
++}
++
++;--- double.ll
++; DOUBLE-LABEL: load64:
++; DOUBLE: fence rw, rw
++; DOUBLE: ld a0, 0(a0)
++; DOUBLE: fence r, rw
++; DOUBLE: ret
++define i64 @load64(ptr %p) {
++  %v = load atomic i64, ptr %p seq_cst, align 8
++  ret i64 %v
++}
++
++; DOUBLE-LABEL: store64:
++; DOUBLE: fence rw, w
++; DOUBLE: sd a1, 0(a0)
++; DOUBLE: ret
++define void @store64(ptr %p, i64 %v) {
++  store atomic i64 %v, ptr %p release, align 8
++  ret void
++}
++
++;--- rmw-cas.ll
++; COMMON-LABEL: add8:
++; LIB: call __sync_fetch_and_add_1
++; LRSC: lr.w
++; LRSC: sc.w
++; COMMON: ret
++define i8 @add8(ptr %p, i8 %v) {
++  %old = atomicrmw add ptr %p, i8 %v seq_cst, align 1
++  ret i8 %old
++}
++
++; COMMON-LABEL: xchg16:
++; LIB: call __sync_lock_test_and_set_2
++; LRSC: lr.w
++; LRSC: sc.w
++; COMMON: ret
++define i16 @xchg16(ptr %p, i16 %v) {
++  %old = atomicrmw xchg ptr %p, i16 %v seq_cst, align 2
++  ret i16 %old
++}
++
++; COMMON-LABEL: nand32:
++; LIB: call __sync_fetch_and_nand_4
++; LRSC: lr.w
++; LRSC: sc.w
++; COMMON: ret
++define i32 @nand32(ptr %p, i32 %v) {
++  %old = atomicrmw nand ptr %p, i32 %v seq_cst, align 4
++  ret i32 %old
++}
++
++; COMMON-LABEL: cas8:
++; LIB: call __sync_val_compare_and_swap_1
++; LRSC: lr.w
++; LRSC: sc.w
++; COMMON: ret
++define {i8, i1} @cas8(ptr %p, i8 %e, i8 %v) {
++  %old = cmpxchg ptr %p, i8 %e, i8 %v seq_cst seq_cst, align 1
++  ret {i8, i1} %old
++}
++
++; COMMON-LABEL: cas32:
++; LIB: call __sync_val_compare_and_swap_4
++; LRSC: lr.w
++; LRSC: sc.w
++; COMMON: ret
++define {i32, i1} @cas32(ptr %p, i32 %e, i32 %v) {
++  %old = cmpxchg ptr %p, i32 %e, i32 %v seq_cst seq_cst, align 4
++  ret {i32, i1} %old
++}
++
++;--- zacas.ll
++; ZACAS-LABEL: cas32:
++; ZACAS: amocas.w.aqrl
++; ZACAS: ret
++define {i32, i1} @cas32(ptr %p, i32 %e, i32 %v) {
++  %old = cmpxchg ptr %p, i32 %e, i32 %v seq_cst seq_cst, align 4
++  ret {i32, i1} %old
++}
++
++; ZACAS-LABEL: nand32:
++; ZACAS: amocas.w.aqrl
++; ZACAS: ret
++define i32 @nand32(ptr %p, i32 %v) {
++  %old = atomicrmw nand ptr %p, i32 %v seq_cst, align 4
++  ret i32 %old
++}
+diff --git a/llvm/test/CodeGen/RISCV/zaamo-only-native-amo.ll b/llvm/test/CodeGen/RISCV/zaamo-only-native-amo.ll
+new file mode 100644
+index 000000000000..967b8c28a048
+--- /dev/null
++++ b/llvm/test/CodeGen/RISCV/zaamo-only-native-amo.ll
+@@ -0,0 +1,266 @@
++; Native-width Zaamo RMW operations do not require Zalrsc.
++; This covers the native AMO contract used by TReX. It does not establish
++; general Zaamo-only legalization for cmpxchg, subword RMW or unsupported ops.
++;
++; RUN: split-file %s %t
++; RUN: llc -mtriple=riscv32 -mattr=+zaamo,-zalrsc -verify-machineinstrs < %t/word.ll | FileCheck %s --check-prefixes=WORD,WMO-WORD --implicit-check-not=__atomic --implicit-check-not=lr. --implicit-check-not=sc.
++; RUN: llc -mtriple=riscv64 -mattr=+zaamo,-zalrsc -verify-machineinstrs < %t/word.ll | FileCheck %s --check-prefixes=WORD,WMO-WORD --implicit-check-not=__atomic --implicit-check-not=lr. --implicit-check-not=sc.
++; RUN: llc -mtriple=riscv32 -mattr=+zaamo,-zalrsc,+ztso -verify-machineinstrs < %t/word.ll | FileCheck %s --check-prefixes=WORD,TSO-WORD --implicit-check-not=__atomic --implicit-check-not=lr. --implicit-check-not=sc.
++; RUN: llc -mtriple=riscv64 -mattr=+zaamo,-zalrsc,+ztso -verify-machineinstrs < %t/word.ll | FileCheck %s --check-prefixes=WORD,TSO-WORD --implicit-check-not=__atomic --implicit-check-not=lr. --implicit-check-not=sc.
++; RUN: llc -mtriple=riscv64 -mattr=+zaamo,-zalrsc -verify-machineinstrs < %t/double.ll | FileCheck %s --check-prefixes=DOUBLE,WMO-DOUBLE --implicit-check-not=__atomic --implicit-check-not=lr. --implicit-check-not=sc.
++; RUN: llc -mtriple=riscv64 -mattr=+zaamo,-zalrsc,+ztso -verify-machineinstrs < %t/double.ll | FileCheck %s --check-prefixes=DOUBLE,TSO-DOUBLE --implicit-check-not=__atomic --implicit-check-not=lr. --implicit-check-not=sc.
++
++;--- word.ll
++
++; WORD-LABEL: xchg_i32:
++; WORD: amoswap.w{{[ \t]}}
++; WORD: ret
++define i32 @xchg_i32(ptr %address, i32 %value) nounwind {
++  %old = atomicrmw xchg ptr %address, i32 %value monotonic, align 4
++  ret i32 %old
++}
++
++; WORD-LABEL: add_i32:
++; WORD: amoadd.w{{[ \t]}}
++; WORD: ret
++define i32 @add_i32(ptr %address, i32 %value) nounwind {
++  %old = atomicrmw add ptr %address, i32 %value monotonic, align 4
++  ret i32 %old
++}
++
++; WORD-LABEL: sub_i32:
++; WORD: neg {{[a-z0-9]+}}, a1
++; WORD: amoadd.w{{[ \t]}}
++; WORD: ret
++define i32 @sub_i32(ptr %address, i32 %value) nounwind {
++  %old = atomicrmw sub ptr %address, i32 %value monotonic, align 4
++  ret i32 %old
++}
++
++; WORD-LABEL: and_i32:
++; WORD: amoand.w{{[ \t]}}
++; WORD: ret
++define i32 @and_i32(ptr %address, i32 %value) nounwind {
++  %old = atomicrmw and ptr %address, i32 %value monotonic, align 4
++  ret i32 %old
++}
++
++; WORD-LABEL: or_i32:
++; WORD: amoor.w{{[ \t]}}
++; WORD: ret
++define i32 @or_i32(ptr %address, i32 %value) nounwind {
++  %old = atomicrmw or ptr %address, i32 %value monotonic, align 4
++  ret i32 %old
++}
++
++; WORD-LABEL: xor_i32:
++; WORD: amoxor.w{{[ \t]}}
++; WORD: ret
++define i32 @xor_i32(ptr %address, i32 %value) nounwind {
++  %old = atomicrmw xor ptr %address, i32 %value monotonic, align 4
++  ret i32 %old
++}
++
++; WORD-LABEL: min_i32:
++; WORD: amomin.w{{[ \t]}}
++; WORD: ret
++define i32 @min_i32(ptr %address, i32 %value) nounwind {
++  %old = atomicrmw min ptr %address, i32 %value monotonic, align 4
++  ret i32 %old
++}
++
++; WORD-LABEL: max_i32:
++; WORD: amomax.w{{[ \t]}}
++; WORD: ret
++define i32 @max_i32(ptr %address, i32 %value) nounwind {
++  %old = atomicrmw max ptr %address, i32 %value monotonic, align 4
++  ret i32 %old
++}
++
++; WORD-LABEL: umin_i32:
++; WORD: amominu.w{{[ \t]}}
++; WORD: ret
++define i32 @umin_i32(ptr %address, i32 %value) nounwind {
++  %old = atomicrmw umin ptr %address, i32 %value monotonic, align 4
++  ret i32 %old
++}
++
++; WORD-LABEL: umax_i32:
++; WORD: amomaxu.w{{[ \t]}}
++; WORD: ret
++define i32 @umax_i32(ptr %address, i32 %value) nounwind {
++  %old = atomicrmw umax ptr %address, i32 %value monotonic, align 4
++  ret i32 %old
++}
++
++; WORD-LABEL: xchg_i32_acquire:
++; WMO-WORD: amoswap.w.aq{{[ \t]}}
++; TSO-WORD: amoswap.w{{[ \t]}}
++; WORD: ret
++define i32 @xchg_i32_acquire(ptr %address, i32 %value) nounwind {
++  %old = atomicrmw xchg ptr %address, i32 %value acquire, align 4
++  ret i32 %old
++}
++
++; WORD-LABEL: xchg_i32_release:
++; WMO-WORD: amoswap.w.rl{{[ \t]}}
++; TSO-WORD: amoswap.w{{[ \t]}}
++; WORD: ret
++define i32 @xchg_i32_release(ptr %address, i32 %value) nounwind {
++  %old = atomicrmw xchg ptr %address, i32 %value release, align 4
++  ret i32 %old
++}
++
++; WORD-LABEL: xchg_i32_acq_rel:
++; WMO-WORD: amoswap.w.aqrl{{[ \t]}}
++; TSO-WORD: amoswap.w{{[ \t]}}
++; WORD: ret
++define i32 @xchg_i32_acq_rel(ptr %address, i32 %value) nounwind {
++  %old = atomicrmw xchg ptr %address, i32 %value acq_rel, align 4
++  ret i32 %old
++}
++
++; WORD-LABEL: xchg_i32_seq_cst:
++; WMO-WORD: amoswap.w.aqrl{{[ \t]}}
++; TSO-WORD: amoswap.w{{[ \t]}}
++; WORD: ret
++define i32 @xchg_i32_seq_cst(ptr %address, i32 %value) nounwind {
++  %old = atomicrmw xchg ptr %address, i32 %value seq_cst, align 4
++  ret i32 %old
++}
++
++; WORD-LABEL: add_i32_unused:
++; WMO-WORD: amoadd.w.aqrl zero,
++; TSO-WORD: amoadd.w zero,
++; WORD: ret
++define void @add_i32_unused(ptr %address, i32 %value) nounwind {
++  %old = atomicrmw add ptr %address, i32 %value seq_cst, align 4
++  ret void
++}
++;--- double.ll
++
++; DOUBLE-LABEL: xchg_i64:
++; DOUBLE: amoswap.d{{[ \t]}}
++; DOUBLE: ret
++define i64 @xchg_i64(ptr %address, i64 %value) nounwind {
++  %old = atomicrmw xchg ptr %address, i64 %value monotonic, align 8
++  ret i64 %old
++}
++
++; DOUBLE-LABEL: add_i64:
++; DOUBLE: amoadd.d{{[ \t]}}
++; DOUBLE: ret
++define i64 @add_i64(ptr %address, i64 %value) nounwind {
++  %old = atomicrmw add ptr %address, i64 %value monotonic, align 8
++  ret i64 %old
++}
++
++; DOUBLE-LABEL: sub_i64:
++; DOUBLE: neg {{[a-z0-9]+}}, a1
++; DOUBLE: amoadd.d{{[ \t]}}
++; DOUBLE: ret
++define i64 @sub_i64(ptr %address, i64 %value) nounwind {
++  %old = atomicrmw sub ptr %address, i64 %value monotonic, align 8
++  ret i64 %old
++}
++
++; DOUBLE-LABEL: and_i64:
++; DOUBLE: amoand.d{{[ \t]}}
++; DOUBLE: ret
++define i64 @and_i64(ptr %address, i64 %value) nounwind {
++  %old = atomicrmw and ptr %address, i64 %value monotonic, align 8
++  ret i64 %old
++}
++
++; DOUBLE-LABEL: or_i64:
++; DOUBLE: amoor.d{{[ \t]}}
++; DOUBLE: ret
++define i64 @or_i64(ptr %address, i64 %value) nounwind {
++  %old = atomicrmw or ptr %address, i64 %value monotonic, align 8
++  ret i64 %old
++}
++
++; DOUBLE-LABEL: xor_i64:
++; DOUBLE: amoxor.d{{[ \t]}}
++; DOUBLE: ret
++define i64 @xor_i64(ptr %address, i64 %value) nounwind {
++  %old = atomicrmw xor ptr %address, i64 %value monotonic, align 8
++  ret i64 %old
++}
++
++; DOUBLE-LABEL: min_i64:
++; DOUBLE: amomin.d{{[ \t]}}
++; DOUBLE: ret
++define i64 @min_i64(ptr %address, i64 %value) nounwind {
++  %old = atomicrmw min ptr %address, i64 %value monotonic, align 8
++  ret i64 %old
++}
++
++; DOUBLE-LABEL: max_i64:
++; DOUBLE: amomax.d{{[ \t]}}
++; DOUBLE: ret
++define i64 @max_i64(ptr %address, i64 %value) nounwind {
++  %old = atomicrmw max ptr %address, i64 %value monotonic, align 8
++  ret i64 %old
++}
++
++; DOUBLE-LABEL: umin_i64:
++; DOUBLE: amominu.d{{[ \t]}}
++; DOUBLE: ret
++define i64 @umin_i64(ptr %address, i64 %value) nounwind {
++  %old = atomicrmw umin ptr %address, i64 %value monotonic, align 8
++  ret i64 %old
++}
++
++; DOUBLE-LABEL: umax_i64:
++; DOUBLE: amomaxu.d{{[ \t]}}
++; DOUBLE: ret
++define i64 @umax_i64(ptr %address, i64 %value) nounwind {
++  %old = atomicrmw umax ptr %address, i64 %value monotonic, align 8
++  ret i64 %old
++}
++
++; DOUBLE-LABEL: xchg_i64_acquire:
++; WMO-DOUBLE: amoswap.d.aq{{[ \t]}}
++; TSO-DOUBLE: amoswap.d{{[ \t]}}
++; DOUBLE: ret
++define i64 @xchg_i64_acquire(ptr %address, i64 %value) nounwind {
++  %old = atomicrmw xchg ptr %address, i64 %value acquire, align 8
++  ret i64 %old
++}
++
++; DOUBLE-LABEL: xchg_i64_release:
++; WMO-DOUBLE: amoswap.d.rl{{[ \t]}}
++; TSO-DOUBLE: amoswap.d{{[ \t]}}
++; DOUBLE: ret
++define i64 @xchg_i64_release(ptr %address, i64 %value) nounwind {
++  %old = atomicrmw xchg ptr %address, i64 %value release, align 8
++  ret i64 %old
++}
++
++; DOUBLE-LABEL: xchg_i64_acq_rel:
++; WMO-DOUBLE: amoswap.d.aqrl{{[ \t]}}
++; TSO-DOUBLE: amoswap.d{{[ \t]}}
++; DOUBLE: ret
++define i64 @xchg_i64_acq_rel(ptr %address, i64 %value) nounwind {
++  %old = atomicrmw xchg ptr %address, i64 %value acq_rel, align 8
++  ret i64 %old
++}
++
++; DOUBLE-LABEL: xchg_i64_seq_cst:
++; WMO-DOUBLE: amoswap.d.aqrl{{[ \t]}}
++; TSO-DOUBLE: amoswap.d{{[ \t]}}
++; DOUBLE: ret
++define i64 @xchg_i64_seq_cst(ptr %address, i64 %value) nounwind {
++  %old = atomicrmw xchg ptr %address, i64 %value seq_cst, align 8
++  ret i64 %old
++}
++
++; DOUBLE-LABEL: add_i64_unused:
++; WMO-DOUBLE: amoadd.d.aqrl zero,
++; TSO-DOUBLE: amoadd.d zero,
++; DOUBLE: ret
++define void @add_i64_unused(ptr %address, i64 %value) nounwind {
++  %old = atomicrmw add ptr %address, i64 %value seq_cst, align 8
++  ret void
++}
+diff --git a/mlir/lib/Conversion/AffineToStandard/AffineToStandard.cpp b/mlir/lib/Conversion/AffineToStandard/AffineToStandard.cpp
+index 367826c93e24..9d40382241b2 100644
+--- a/mlir/lib/Conversion/AffineToStandard/AffineToStandard.cpp
++++ b/mlir/lib/Conversion/AffineToStandard/AffineToStandard.cpp
+@@ -21,6 +21,7 @@
+ #include "mlir/Dialect/Vector/IR/VectorOps.h"
+ #include "mlir/IR/IntegerSet.h"
+ #include "mlir/IR/MLIRContext.h"
++#include "mlir/IR/PatternMatch.h"
+ #include "mlir/Transforms/DialectConversion.h"
+ #include "mlir/Transforms/Passes.h"
+ 
+@@ -560,6 +561,25 @@ void mlir::populateAffineToVectorConversionPatterns(
+ }
+ 
+ namespace {
++// Observe committed mutations, including folds of ops not explicitly legal on
++// the target. The absence of Affine ops alone does not guarantee unchanged IR.
++struct ConversionChanges : RewriterBase::Listener {
++  void notifyOperationInserted(Operation *, OpBuilder::InsertPoint) override {
++    changed = true;
++  }
++  void notifyOperationModified(Operation *) override { changed = true; }
++  void notifyOperationReplaced(Operation *, ValueRange) override {
++    changed = true;
++  }
++  void notifyOperationErased(Operation *) override { changed = true; }
++  void notifyBlockInserted(Block *, Region *, Region::iterator) override {
++    changed = true;
++  }
++  void notifyBlockErased(Block *) override { changed = true; }
++
++  bool changed = false;
++};
++
+ class LowerAffine : public impl::LowerAffinePassBase<LowerAffine> {
+   void runOnOperation() override {
+     RewritePatternSet patterns(&getContext());
+@@ -569,9 +589,14 @@ class LowerAffine : public impl::LowerAffinePassBase<LowerAffine> {
+     ConversionTarget target(getContext());
+     target.addLegalDialect<arith::ArithDialect, memref::MemRefDialect,
+                            scf::SCFDialect, VectorDialect>();
++    ConversionChanges changes;
++    ConversionConfig config;
++    config.listener = &changes;
+     if (failed(applyPartialConversion(getOperation(), target,
+-                                      std::move(patterns))))
+-      signalPassFailure();
++                                      std::move(patterns), config)))
++      return signalPassFailure();
++    if (!changes.changed)
++      markAllAnalysesPreserved();
+   }
+ };
+ } // namespace
+diff --git a/mlir/lib/Target/LLVMIR/Dialect/LLVMIR/LLVMToLLVMIRTranslation.cpp b/mlir/lib/Target/LLVMIR/Dialect/LLVMIR/LLVMToLLVMIRTranslation.cpp
+index d96a3b130ee2..a311b3bb1886 100644
+--- a/mlir/lib/Target/LLVMIR/Dialect/LLVMIR/LLVMToLLVMIRTranslation.cpp
++++ b/mlir/lib/Target/LLVMIR/Dialect/LLVMIR/LLVMToLLVMIRTranslation.cpp
+@@ -26,6 +26,7 @@
+ #include "llvm/IR/IRBuilder.h"
+ #include "llvm/IR/InlineAsm.h"
+ #include "llvm/IR/Instructions.h"
++#include "llvm/IR/Intrinsics.h"
+ #include "llvm/IR/MDBuilder.h"
+ #include "llvm/IR/MatrixBuilder.h"
+ #include "llvm/IR/MemoryModelRelaxationAnnotations.h"
+@@ -91,8 +92,14 @@ getOverloadedDeclaration(CallIntrinsicOp op, llvm::Intrinsic::ID id,
+   else
+     resTy = moduleTranslation.convertType(op.getResult(0).getType());
+ 
+-  // ATM we do not support variadic intrinsics.
+-  llvm::FunctionType *ft = llvm::FunctionType::get(resTy, allArgTys, false);
++  // Match only the fixed prefix of a variadic intrinsic declaration. The call
++  // below keeps all actual operands, including the variadic tail.
++  SmallVector<llvm::Intrinsic::IITDescriptor, 8> descriptors;
++  auto [entries, numArgs, isVarArg] =
++      llvm::Intrinsic::getIntrinsicInfoTableEntries(id, descriptors);
++  if (isVarArg && allArgTys.size() > numArgs)
++    allArgTys.resize(numArgs);
++  llvm::FunctionType *ft = llvm::FunctionType::get(resTy, allArgTys, isVarArg);
+ 
+   std::string errorMsg;
+   llvm::raw_string_ostream errorOS(errorMsg);
+diff --git a/mlir/test/Dialect/LLVMIR/call-intrin.mlir b/mlir/test/Dialect/LLVMIR/call-intrin.mlir
+index 7a12e09eb648..b2610e02a7f0 100644
+--- a/mlir/test/Dialect/LLVMIR/call-intrin.mlir
++++ b/mlir/test/Dialect/LLVMIR/call-intrin.mlir
+@@ -146,3 +146,57 @@ llvm.func @read_named_register() -> i32 {
+       : (!llvm.metadata) -> i32
+   llvm.return %r : i32
+ }
++
++// -----
++
++// CHECK-LABEL: define i64 @overloaded_variadic_empty_tail(
++// CHECK: call i64 (i64, i32, ptr, i32, ...) @llvm.experimental.patchpoint.i64(i64 0, i32 0, ptr null, i32 0)
++llvm.func @overloaded_variadic_empty_tail() -> i64 {
++  %target = llvm.mlir.zero : !llvm.ptr
++  %id = llvm.mlir.constant(0 : i64) : i64
++  %zero = llvm.mlir.constant(0 : i32) : i32
++  %result = llvm.call_intrinsic "llvm.experimental.patchpoint"(%id, %zero, %target, %zero) : (i64, i32, !llvm.ptr, i32) -> i64
++  llvm.return %result : i64
++}
++
++// -----
++
++// CHECK-LABEL: define i64 @overloaded_variadic_live_tail(
++// CHECK: call i64 (i64, i32, ptr, i32, ...) @llvm.experimental.patchpoint.i64(i64 0, i32 0, ptr null, i32 0, i64 %{{.*}}, i32 %{{.*}})
++llvm.func @overloaded_variadic_live_tail(%wide: i64, %narrow: i32) -> i64 {
++  %target = llvm.mlir.zero : !llvm.ptr
++  %id = llvm.mlir.constant(0 : i64) : i64
++  %zero = llvm.mlir.constant(0 : i32) : i32
++  %result = llvm.call_intrinsic "llvm.experimental.patchpoint"(%id, %zero, %target, %zero, %wide, %narrow) : (i64, i32, !llvm.ptr, i32, i64, i32) -> i64
++  llvm.return %result : i64
++}
++
++// -----
++
++llvm.func @overloaded_variadic_missing_prefix(%target: !llvm.ptr) -> i64 {
++  %id = llvm.mlir.constant(0 : i64) : i64
++  %zero = llvm.mlir.constant(0 : i32) : i32
++  // expected-error@below {{intrinsic has incorrect number of args. Expected 4, but got 3}}
++  // expected-error@below {{LLVM Translation failed for operation: llvm.call_intrinsic}}
++  %result = llvm.call_intrinsic "llvm.experimental.patchpoint"(%id, %zero, %target) : (i64, i32, !llvm.ptr) -> i64
++  llvm.return %result : i64
++}
++
++// -----
++
++llvm.func @overloaded_variadic_wrong_prefix(%target: !llvm.ptr) -> i64 {
++  %zero = llvm.mlir.constant(0 : i32) : i32
++  // expected-error@below {{intrinsic argument 0 type expected i64, but got i32}}
++  // expected-error@below {{LLVM Translation failed for operation: llvm.call_intrinsic}}
++  %result = llvm.call_intrinsic "llvm.experimental.patchpoint"(%zero, %zero, %target, %zero) : (i32, i32, !llvm.ptr, i32) -> i64
++  llvm.return %result : i64
++}
++
++// -----
++
++llvm.func @overloaded_fixed_extra_argument(%value: f32) -> f32 {
++  // expected-error@below {{intrinsic has incorrect number of args. Expected 1, but got 2}}
++  // expected-error@below {{LLVM Translation failed for operation: llvm.call_intrinsic}}
++  %result = llvm.call_intrinsic "llvm.round"(%value, %value) : (f32, f32) -> f32
++  llvm.return %result : f32
++}
+-- 
+2.34.1
+
