@@ -1,0 +1,88 @@
+From e7e67dc32d3b9cc0becfa085bd76bcbdf7b44158 Mon Sep 17 00:00:00 2001
+From: Shihao Gao <1574987177@qq.com>
+Date: Sat, 5 Dec 2026 10:26:02 +0000
+Subject: [PATCH 103/106] Admit Wormhole packer L1 accumulation configuration
+ writes
+
+---
+ llvm/include/llvm/IR/IntrinsicsTT.td              |  3 +++
+ .../Target/RISCV/RISCVInstrInfoTensixNative.td    |  7 +++++++
+ llvm/test/MC/RISCV/xtttensixwh-pack-relu.s        | 15 +++++++++++++++
+ 3 files changed, 25 insertions(+)
+
+diff --git a/llvm/include/llvm/IR/IntrinsicsTT.td b/llvm/include/llvm/IR/IntrinsicsTT.td
+index 860ab5ccfe85..d02a1977ef43 100644
+--- a/llvm/include/llvm/IR/IntrinsicsTT.td
++++ b/llvm/include/llvm/IR/IntrinsicsTT.td
+@@ -298,6 +298,9 @@ def int_tt_wh_rmwcib0_mop : TTOrdinaryIntrinsic<4, 0>;
+ def int_tt_wh_rmwcib1 : TTOrdinaryIntrinsic<3, 0>;
+ def int_tt_wh_rmwcib1_port : TTOrdinaryIntrinsic<3, 1>;
+ def int_tt_wh_rmwcib1_mop : TTOrdinaryIntrinsic<4, 0>;
++def int_tt_wh_rmwcib2 : TTOrdinaryIntrinsic<3, 0>;
++def int_tt_wh_rmwcib2_port : TTOrdinaryIntrinsic<3, 1>;
++def int_tt_wh_rmwcib2_mop : TTOrdinaryIntrinsic<4, 0>;
+ def int_tt_wh_rmwcib3 : TTOrdinaryIntrinsic<3, 0>;
+ def int_tt_wh_rmwcib3_port : TTOrdinaryIntrinsic<3, 1>;
+ def int_tt_wh_rmwcib3_mop : TTOrdinaryIntrinsic<4, 0>;
+diff --git a/llvm/lib/Target/RISCV/RISCVInstrInfoTensixNative.td b/llvm/lib/Target/RISCV/RISCVInstrInfoTensixNative.td
+index 398107b75271..567b5f605698 100644
+--- a/llvm/lib/Target/RISCV/RISCVInstrInfoTensixNative.td
++++ b/llvm/lib/Target/RISCV/RISCVInstrInfoTensixNative.td
+@@ -1620,6 +1620,13 @@ def TTRMWCIB2 : TensixOrdinaryInst<"RMWCIB2", 0xb5,
+     "$cfgregaddr, $data, $mask",
+     ["cfgregaddr", "data", "mask"],
+     [223, 255, 255]> {
++  // PACK_L1_ACC is bit 21 of each packer's THCON configuration word.
++  let Predicates = [HasVendorXTTTensix];
++  let WormholeSupported = 1;
++  let WormholeFieldMaxima = [187, 255, 255];
++  let WormholeLogicalForms = !listconcat(
++      !foreach(reg, [59, 87, 99, 127], [reg, 0, 32]),
++      !foreach(reg, [59, 87, 99, 127], [reg, 32, 32]));
+   bits<8> cfgregaddr;
+   bits<8> data;
+   bits<8> mask;
+diff --git a/llvm/test/MC/RISCV/xtttensixwh-pack-relu.s b/llvm/test/MC/RISCV/xtttensixwh-pack-relu.s
+index f7928b2857c5..a8ec836d1005 100644
+--- a/llvm/test/MC/RISCV/xtttensixwh-pack-relu.s
++++ b/llvm/test/MC/RISCV/xtttensixwh-pack-relu.s
+@@ -25,10 +25,16 @@
+ # CHECK: ttrmwcib3 1, 10, 30
+ # CHECK: ttrmwcib3 1, 16, 30
+ # CHECK: ttrmwcib3 1, 18, 30
++# CHECK: ttrmwcib2 59, 32, 32
++# CHECK: ttrmwcib2 87, 0, 32
++# CHECK: ttrmwcib2 99, 32, 32
++# CHECK: ttrmwcib2 127, 0, 32
+ # INVALID-COUNT-10: error: Wormhole RMWCIB0 does not match an admitted logical form
+ # INVALID-COUNT-3: error: Wormhole RMWCIB1 does not match an admitted logical form
+ # INVALID-COUNT-2: error: Wormhole RMWCIB3 does not match an admitted logical form
+ 
++# INVALID-COUNT-3: error: Wormhole RMWCIB2 does not match an admitted logical form
++
+ #--- valid.s
+ ttrmwcib0 2, 4, 60
+ ttrmwcib0 2, 0, 60
+@@ -58,6 +64,12 @@ ttrmwcib3 1, 10, 30
+ ttrmwcib3 1, 16, 30
+ ttrmwcib3 1, 18, 30
+ 
++# Each packer has its own L1 accumulation configuration word.
++ttrmwcib2 59, 32, 32
++ttrmwcib2 87, 0, 32
++ttrmwcib2 99, 32, 32
++ttrmwcib2 127, 0, 32
++
+ #--- invalid.s
+ # A threshold mode, the adjacent ALU control bits, and unrelated words stay out.
+ ttrmwcib0 2, 8, 60
+@@ -78,3 +90,6 @@ ttrmwcib1 0, 2, 7
+ ttrmwcib1 0, 1, 3
+ ttrmwcib3 1, 10, 62
+ ttrmwcib3 1, 4, 30
++ttrmwcib2 58, 32, 32
++ttrmwcib2 87, 0, 33
++ttrmwcib2 127, 16, 32
+-- 
+2.34.1
+

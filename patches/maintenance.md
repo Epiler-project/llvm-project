@@ -1,60 +1,56 @@
 # `trex-llvm` Patch Maintenance Policy
 
-`trex-llvm` is the cleanroom LLVM 24 / MLIR / LLD core baseline for the TReX six-repository architecture. It carries only minimal, general-purpose core patches on top of upstream LLVM and strictly excludes all vendor backend intrinsics and target extensions.
+`trex-llvm` (`Epiler-project/llvm-project`, branch `trex/core`) is the unified LLVM 24 / MLIR / LLD compiler baseline for the TReX multi-repository ecosystem. Every TReX LLVM 24 backend (`trex-nvgpu`, `trex-tenstorrent`, `trex-dayan`, `trex-spacemit`, `trex-bdl`) consumes this single tree through `trex-core`'s `TReX::CompilerLLVM` and `TReX::LLD` (`DirectCoreLLVM`, Architecture A), while `trex-core` permanently retains zero-LLVM `trexbc` (`ExternalTrexBc`, Architecture B) strictly for C++20/CUDA/OpenCL/Metal source emitters and non-LLVM external toolchains.
 
 ## 1. Upstream Base and Baseline Provenance
 
 - **Repository Version**: `0.2.0` (`VERSION`, `TREX_LLVM_VERSION`)
 - **Upstream LLVM Base**: `e2aaada9f5611e3a92b26145127afa7e32e1b1c9` (`e2aaada9f561`, LLVM 24 development tree)
 - **Frozen Monorepo Baseline**: `b749d560146d1c98cd4efa07b38ddcc5218319cf`
-- **Core Patch Stack Tip**: `c671f2d90ca9a3d70a9f00d66074ef65050380ee` (`c671f2d90ca9`)
+- **Core Patch Stack Base**: `c671f2d90ca9a3d70a9f00d66074ef65050380ee` (`patches/core/0001..0003`)
 
-All TReX-specific compiler delta above `e2aaada9f561` is captured verbatim as an ordered `git format-patch` series under `patches/core/`.
+All TReX-specific compiler delta above `e2aaada9f561` is captured verbatim as a strictly ordered, namespace-isolated three-tier `git format-patch` series under `patches/{core,tenstorrent,dayan}/`.
 
-## 2. Core Patch Series (`patches/core/0001..0003`)
+## 2. Three-Tier Patch Series (`patches/{core,tenstorrent,dayan}/`)
 
-| # | Patch File | Commit | Scope & Purpose |
-|---|------------|--------|-----------------|
-| 0001 | `patches/core/0001-build-cmake-TableGen-depfile-stamp-recovery-AddMLIR-.patch` | `a44017981920` | CMake/TableGen build robustness: TableGen depfile & stamp recovery (`RecoverTableGenOutput.cmake`, `RewriteTableGenDepfile.cmake`, `TableGen.cmake`), Clang resource header TableGen targets, `AddMLIR.cmake` explicit headers, `mlir-src-sharder` depfile support + test, and `third-party/unittest` EH flags. |
-| 0002 | `patches/core/0002-llvm-object-support-Split-lightweight-LLVMObjectSupp.patch` | `1efef10567e8` | Splits lightweight `LLVMObjectSupport` (`BBAddrMap`, `Decompressor`, `ELF`, `Error`, linking only `Support`) from `LLVMObject` for runtime-only ELF consumers, and adds the structural backend partition checker (`llvm/utils/trex/check-backend-partition.py`). |
-| 0003 | `patches/core/0003-core-codegen-and-mlir-hooks-RegAllocFast-BUNDLE-fix-.patch` | `c671f2d90ca9` | General codegen & MLIR correctness hooks: `TargetTransformInfo::UnrollingPreferences::PreserveIterations` (no-unroll contract in `LoopUnrollPass`, `LoopUnrollAndJamPass`, `LoopFuse`, `LowerMatrixIntrinsics`), `RegAllocFast` `BUNDLE` / tied undef subreg fix, RISC-V `copyImplicitOps` and `Zaamo`-only legalization/native AMO patterns + MIR/IR tests, `X86WinEHUnwindV2` C++20 fix, and minimal `AffineToStandard` / `LLVMToLLVMIRTranslation` hooks + test. |
+| Tier | Patch Files | Scope & Subtarget Isolation Boundary |
+|------|-------------|--------------------------------------|
+| **`patches/core/`** | `0001`..`0004` | Generic build/TableGen robustness (`0001`), runtime-only `LLVMObjectSupport` split + `check-backend-partition.py` (`0002`), `PreserveIterations` / `RegAllocFast` `BUNDLE` / RISC-V `Zaamo` / minimal MLIR hooks (`0003`), and unified `check-backend-partition.py` v2 (`0004`). **Zero vendor intrinsics or target passes.** |
+| **`patches/tenstorrent/`** | `0101`..`0106` | Tenstorrent Wormhole B0 (`+xtttensixwh`) and Blackhole (`+xtttensixbh`) RISC-V MC/disassembler, dual-gen `@llvm.tt.{wh,bh}.*` (`IntrinsicsTT.td`), bound lowering, structured replay, and hazard verifier. Strictly gated by `FeatureVendorXTTTensix{WH,BH}`; zero Dayan/BOSC symbols. |
+| **`patches/dayan/`** | `0201`..`0202` | OpenDayan `RVTNG v2` (`+tx*` / `+ztx*`) 64-bit RISC-V MC/disassembler/Clang builtins, `IntrinsicsRISCVTX.td`, `RISCVInstrRVT.td`, and 8-byte alignment `TSFlags` (`Requires64BitAlignmentShift` guarded by `static_assert(< 64)`). Strictly gated by `HasTX*OrZTX*`; zero Tensix/BOSC symbols. |
 
-The patch series is strictly ordered and verified to apply cleanly with zero diff against `e2aaada9f561` via `git am patches/core/*.patch`.
+> **Zero-patch upstream targets**: NVIDIA Hopper `sm_90a` (`NVPTX`), SpacemiT K3 `spacemit-a100` (`RISCV` + upstream `XSMTVDotII`), and BDLv1-mini (`RISCV` inline `.insn`) require **0 patches** above `e2aaada9f561`.
 
-## 3. Zero-Vendor-Intrinsic Invariant
+## 3. Four Mandatory Isolation Gates (`check-backend-partition.py` v2)
 
-`trex-llvm` enforces a strict **zero vendor backend delta** boundary:
+Before merging any update or completing an upstream rebase, ALL four gates MUST pass:
 
-- **0 Tenstorrent / Tensix / SFPI intrinsics or target passes**: No `IntrinsicsTT.td`, `IntrinsicsRISCVTensix*.td`, `TensixMOPSequence`, `RISCVTensix*`, or SFPU/replay passes.
-- **0 OpenDayan / RVTNG / TX intrinsics or target passes**: No `IntrinsicsRISCVTX.td`, Dayan-specific RISCV MC/codegen, or custom RVTNG machine passes.
-- **0 BOSC accelerator symbols or target extensions**: No `BOSC` / `XBOSC` intrinsics or passes.
-- Only upstream LLVM/MLIR/LLD targets (plus standard upstream RISC-V ISA extensions such as `Zaamo` and upstream processor definitions) and the 3 generic core patches above may live in `trex-llvm`.
-
-All vendor-specific LLVM intrinsics, target extensions, MC emitters, and machine passes belong exclusively in their respective vendor backend repositories or patch overlays, never in `trex-llvm`.
-
-### Verification Check
-
-Before merging any update or completing an upstream rebase, verify the invariant:
-
-1. Diff `e2aaada9f561..HEAD` (excluding `patches/`, `TREX_LLVM_*`, `VERSION`) matches `patches/core/0001..0003` with zero unrecorded compiler changes.
-2. Confirm zero vendor intrinsic files exist (`llvm/include/llvm/IR/IntrinsicsTT*.td`, `llvm/include/llvm/IR/IntrinsicsRISCVTensix*.td`, `llvm/include/llvm/IR/IntrinsicsRISCVTX*.td`, `llvm/lib/Target/RISCV/RISCVTensix*`).
-3. Confirm no vendor intrinsic definitions (`@llvm.tt.*`, `@llvm.riscv.tt.*`, `@llvm.riscv.tx.*`, `int_tt_*`, `int_riscv_tx_*`) exist anywhere under `llvm/include/llvm/IR/` or `llvm/lib/Target/RISCV/`.
+1. **Zero-Diff Detached Replay Gate**: Applying `git am patches/core/*.patch patches/tenstorrent/*.patch patches/dayan/*.patch` onto detached `e2aaada9f561` MUST produce **zero diff** against `HEAD` across all compiler source trees (`llvm/`, `mlir/`, `clang/`, `lld/`, `cmake/`, `third-party/`).
+2. **Namespace & Subtarget Partition Gate**:
+   ```bash
+   python3 llvm/utils/trex/check-backend-partition.py \
+     --bosc absent --tensix-stage l2-clean --unified-vendor-series
+   ```
+   Enforces:
+   - `patches/core/`: zero vendor files or vendor intrinsic symbols;
+   - `patches/tenstorrent/`: zero Dayan (`TX`/`RVT`) or BOSC references, `l2-clean` dual-gen `@llvm.tt.{wh,bh}.*` contract;
+   - `patches/dayan/`: zero Tensix/TT or BOSC references, `static_assert(Requires64BitAlignmentShift < 64)` present;
+   - `LLVMObjectSupport` (`llvm/lib/Object/CMakeLists.txt`) links **ONLY** `Support` (preserving runtime zero-LLVM isolation).
+3. **Non-Interference Gate**:
+   - Without `+xtttensix*`, Tensix compressed-space words decode as standard RVC or fail; `-mcpu=spacemit-a100` (`XSMTVDotII`) and `nvptx64` (`sm_90a`) codegen outputs remain byte-identical.
+   - Without `+tx* / +ztx*`, Dayan 64-bit RVT instructions fail disassembly.
+4. **Targeted LLVM `lit` Regression Gate**: Run Core (`zaamo`, `fast-ra`, `preserve-iterations`, `call-intrin`), Tensix (`tt-*.ll`, `tensix-*.s`), Dayan (`rvt-*.ll`, `rvt-*.s`), and SpacemiT `XSMT` checks.
 
 ## 4. Upstream Rebase Policy
 
 When advancing `trex-llvm` to a newer upstream LLVM commit `<NEW_UPSTREAM_SHA>`:
 
 1. **Fetch & Branch**: Create a rebase branch from `<NEW_UPSTREAM_SHA>`.
-2. **Replay Core Series**: Apply `patches/core/0001..0003` in order using `git am --3way`.
-   - Drop any hunk or patch that has been upstreamed identically into LLVM (update patch numbering accordingly).
-   - Never fold vendor backend code, workarounds, or kernel-specific heuristics into the core series.
-   - Keep each patch narrowly scoped to its owner (`build/cmake`, `llvm/object-support`, `core/codegen-and-mlir-hooks`) with regression tests retained.
-3. **Regenerate Patches & Metadata**:
-   - Export the updated series with `git format-patch -o patches/core <NEW_UPSTREAM_SHA>..HEAD` (before committing metadata).
-   - Verify clean replay on a detached checkout at `<NEW_UPSTREAM_SHA>` via `git am patches/core/*.patch` and confirm `git diff` against the rebased tip is empty.
-   - Update `TREX_LLVM_README.md`, `patches/maintenance.md`, `TREX_LLVM_VERSION`, and `VERSION` in a dedicated chore commit on top of the core patch stack.
-4. **Build & Package Validation**:
-   - Rebuild the `-fPIC` static archive developer package (`trex-llvm-codegen-dev`, targeting `host;RISCV` and `lld`, `Release` + `LLVM_ENABLE_ASSERTIONS=ON`, `CMAKE_POSITION_INDEPENDENT_CODE=ON`) and verify `LLVMConfig.cmake`, `libLLVMCore.a`, `libLLVMRISCVCodeGen.a`, and `liblldELF.a` link cleanly into a shared library (`-shared`).
-   - Run the regression tests introduced by `patches/core/0001..0003` (`zaamo-only-*.ll`, `fast-ra-tied-undef-subreg.mir`, `verify-vl-physical-register.mir`, `call-intrin.mlir`, `src-sharder-depfile.py`).
-5. **Downstream Coordination**:
-   - Bump the `trex-llvm` pin in `trex-core` (`third_party/llvm-project`) and downstream backend repositories only after the cleanroom baseline and `trex-llvm-codegen-dev` verification pass.
+2. **Replay Ordered Three-Tier Series**: Apply `patches/core/*.patch`, then `patches/tenstorrent/*.patch`, then `patches/dayan/*.patch` with `git am --3way`.
+   - Drop any hunk upstreamed identically into LLVM and keep each tier strictly within its namespace.
+   - Verify `static_assert(Requires64BitAlignmentShift < 64)` holds on the new `RISCVBaseInfo.h`.
+3. **Regenerate Patches & Verify Zero-Diff Replay**:
+   - Export updated `patches/core/`, `patches/tenstorrent/`, and `patches/dayan/` series.
+   - Verify detached `git am` replay inside `build/.tmp/` (never `/tmp`) has zero diff against `HEAD` compiler sources and passes `check-backend-partition.py --bosc absent --tensix-stage l2-clean --unified-vendor-series`.
+4. **Downstream Coordination**:
+   - Bump `third_party/llvm-project` and `third_party/source-lock.json` in `trex-core`, rebuild `TReX::CompilerLLVM` + `TReX::LLD` once, republish `compiler_sdk_identity_sha256`, and revalidate downstream `DirectCoreLLVM` plugins (`trex-nvgpu`, `trex-tenstorrent`, `trex-dayan`, `trex-spacemit`) and `ExternalTrexBc` (`demo_backend_plugin`).

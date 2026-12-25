@@ -1,44 +1,71 @@
-# The LLVM Compiler Infrastructure
+# TReX LLVM (`trex-llvm`)
 
-[![OpenSSF Scorecard](https://api.securityscorecards.dev/projects/github.com/llvm/llvm-project/badge)](https://securityscorecards.dev/viewer/?uri=github.com/llvm/llvm-project)
-[![OpenSSF Best Practices](https://www.bestpractices.dev/projects/8273/badge)](https://www.bestpractices.dev/projects/8273)
-[![libc++](https://github.com/llvm/llvm-project/actions/workflows/libcxx-pr-conformance-tests.yaml/badge.svg?branch=main&event=schedule)](https://github.com/llvm/llvm-project/actions/workflows/libcxx-pr-conformance-tests.yaml?query=event%3Aschedule)
+**English** | [简体中文](README.zh-CN.md)
 
-Welcome to the LLVM project!
+**Version**: `0.2.0` · **License**: [Apache-2.0 WITH LLVM-exception](LICENSE.TXT) · **Agent Guide**: [AGENTS.md](AGENTS.md)
 
-This repository contains the source code for LLVM, a toolkit for the
-construction of highly optimized compilers, optimizers, and run-time
-environments.
+`trex-llvm` (`Epiler-project/llvm-project`, branch `trex/core`) is the unified LLVM 24 / MLIR / Clang / LLD compiler foundation for the [TReX](https://github.com/Epiler-project/trex-core) multi-repository ecosystem. It supplies:
 
-The LLVM project has multiple components. The core of the project is
-itself called "LLVM". This contains all of the tools, libraries, and header
-files needed to process intermediate representations and convert them into
-object files. Tools include an assembler, disassembler, bitcode analyzer, and
-bitcode optimizer.
+1. The single pinned LLVM/MLIR/Clang/LLD submodule consumed by `trex-core` (`third_party/llvm-project`), built once and exported via `TReX::CompilerLLVM` and `TReX::LLD` to all LLVM 24 `DirectCoreLLVM` backend plugins (`trex-nvgpu`, `trex-tenstorrent`, `trex-dayan`, `trex-spacemit`, `trex-bdl`); and
+2. Optional relocatable `-fPIC -fno-rtti` static archives (`build/codegen-dev/`) for Architecture B (`ExternalTrexBc`) out-of-tree demo/external toolchains (`trex-core/examples/demo_backend_plugin` Track B).
 
-C-like languages use the [Clang](https://clang.llvm.org/) frontend. This
-component compiles C, C++, Objective-C, and Objective-C++ code into LLVM bitcode
--- and from there into object files, using LLVM.
+> **Codegen Boundary**: All LLVM 24 backends share this single unified `trex-llvm` tree via `DirectCoreLLVM` (Architecture A, eliminating duplicate per-backend `vendor-llvm` builds and `DSO 2` wheels). `trex-core` permanently preserves zero-LLVM `trexbc` (Architecture B) for C++20 / CUDA / OpenCL / Metal source backends and non-LLVM or incompatible-version external toolchains.
 
-Other components include:
-the [libc++ C++ standard library](https://libcxx.llvm.org),
-the [LLD linker](https://lld.llvm.org), and more.
+## Provenance & Unified Three-Tier Patch Stack
 
-## Getting the Source Code and Building LLVM
+All compiler changes above the pinned upstream LLVM 24 base (`e2aaada9f5611e3a92b26145127afa7e32e1b1c9`) are recorded as a strictly ordered, namespace-isolated `git format-patch` stack under [`patches/`](patches/maintenance.md):
 
-Consult the
-[Getting Started with LLVM](https://llvm.org/docs/GettingStarted.html#getting-the-source-code-and-building-llvm)
-page for information on building and running LLVM.
+| Patch Tier | Files | Scope & Isolation Boundary |
+| :--- | :--- | :--- |
+| **`patches/core/`** | `0001..0004` | CMake/TableGen depfile recovery (`0001`), runtime-only `LLVMObjectSupport` split + `check-backend-partition.py` (`0002`), `PreserveIterations` / `RegAllocFast` `BUNDLE` / RISC-V `Zaamo` / minimal MLIR hooks (`0003`), and unified partition gate v2 (`0004`). **Zero vendor intrinsics.** |
+| **`patches/tenstorrent/`** | `0101..0106` | Tenstorrent Wormhole B0 (`+xtttensixwh`) & Blackhole (`+xtttensixbh`) RISC-V MC/disassembler, dual-gen `@llvm.tt.{wh,bh}.*` (`IntrinsicsTT.td`), bound lowering, structured replay, and hazard verifier. |
+| **`patches/dayan/`** | `0201..0202` | OpenDayan `RVTNG v2` (`+tx*`/`+ztx*`) 64-bit RISC-V MC/disassembler/Clang builtins, `IntrinsicsRISCVTX.td`, `RISCVInstrRVT.td`, and 8-byte alignment `TSFlags` (`static_assert(Requires64BitAlignmentShift < 64)`). |
+| **Upstream Zero-Patch Targets** | `0` patches | NVIDIA Hopper `sm_90a` (`NVPTX`), SpacemiT K3 `spacemit-a100` (`RISCV` + `XSMTVDotII`), and BDLv1-mini (`RISCV` inline `.insn`) use upstream LLVM 24 directly. |
 
-For information on how to contribute to the LLVM project, please take a look at
-the [Contributing to LLVM](https://llvm.org/docs/Contributing.html) guide.
+## Isolation & Verification Gates
 
-## Getting in touch
+Every update to `trex-llvm` must pass the automated partition and replay checks (keep all temporary directories inside `build/.tmp/`, never `/tmp`):
 
-Join the [LLVM Discourse forums](https://discourse.llvm.org/), [Discord
-chat](https://discord.gg/xS7Z362),
-[LLVM Office Hours](https://llvm.org/docs/GettingInvolved.html#office-hours) or
-[Regular sync-ups](https://llvm.org/docs/GettingInvolved.html#online-sync-ups).
+```bash
+# 1. Verify three-tier namespace isolation, l2-clean Tensix invariants, BOSC absence,
+#    TSFlags 64-bit static_assert, and runtime-only LLVMObjectSupport linkage
+python3 llvm/utils/trex/check-backend-partition.py \
+  --bosc absent --tensix-stage l2-clean --unified-vendor-series
+```
 
-The LLVM project has adopted a [code of conduct](https://llvm.org/docs/CodeOfConduct.html) for
-participants to all modes of communication within the project.
+Full zero-diff detached `git am` replay instructions and upstream rebase policies are documented in [`patches/maintenance.md`](patches/maintenance.md).
+
+## Optional Relocatable `build/codegen-dev/` Archive Bundle (Track B Demo / External Toolchains)
+
+For external Architecture B (`ExternalTrexBc`) codegen libraries or `trex-core/examples/demo_backend_plugin` (Track B):
+
+```bash
+mkdir -p build/.tmp build/codegen-dev-build
+export TMPDIR="$PWD/build/.tmp"
+
+cmake -G Ninja -S llvm -B build/codegen-dev-build \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_INSTALL_PREFIX="$PWD/build/codegen-dev" \
+  -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+  -DLLVM_ENABLE_ASSERTIONS=ON \
+  -DLLVM_ENABLE_RTTI=OFF \
+  -DLLVM_BUILD_LLVM_DYLIB=OFF \
+  -DLLVM_ENABLE_PROJECTS="lld" \
+  -DLLVM_TARGETS_TO_BUILD="host;RISCV"
+
+cmake --build build/codegen-dev-build --target install --parallel "$(nproc)"
+```
+
+## Ecosystem Links
+
+- Zero-backend Core compiler, runtime & SDK: [`Epiler-project/trex-core`](https://github.com/Epiler-project/trex-core)
+- NVIDIA Hopper backend: [`Epiler-project/trex-nvgpu`](https://github.com/Epiler-project/trex-nvgpu)
+- Tenstorrent backend: [`Epiler-project/trex-tenstorrent`](https://github.com/Epiler-project/trex-tenstorrent)
+- OpenDayan backend: [`Epiler-project/trex-dayan`](https://github.com/Epiler-project/trex-dayan)
+- SpacemiT K3 backend: [`Epiler-project/trex-spacemit`](https://github.com/Epiler-project/trex-spacemit)
+- Benchmarks, `trex-kernels` & `trex-models`: [`Epiler-project/trex-gym`](https://github.com/Epiler-project/trex-gym)
+- Patch maintenance & upstream rebase policy: [`patches/maintenance.md`](patches/maintenance.md)
+
+## License
+
+Licensed under the [Apache License v2.0 with LLVM Exceptions](LICENSE.TXT).

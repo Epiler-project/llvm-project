@@ -1,0 +1,188 @@
+From b94dfd64b1fd310169b493396da7c35c90c7cd76 Mon Sep 17 00:00:00 2001
+From: Shihao Gao <1574987177@qq.com>
+Date: Fri, 25 Dec 2026 08:52:31 +0000
+Subject: [PATCH] [core/partition-gate] Upgrade check-backend-partition.py to
+ v2 unified vendor-series gate
+
+---
+ llvm/utils/trex/check-backend-partition.py | 150 +++++++++++++++++++++
+ 1 file changed, 150 insertions(+)
+
+diff --git a/llvm/utils/trex/check-backend-partition.py b/llvm/utils/trex/check-backend-partition.py
+index 9210f0f8da55..3359534ef72c 100755
+--- a/llvm/utils/trex/check-backend-partition.py
++++ b/llvm/utils/trex/check-backend-partition.py
+@@ -715,6 +715,144 @@ def check_tensix_stage(root, stage, freeze_ref, merge_base):
+     return errors
+ 
+ 
++def _iter_patch_added_lines(patch_path):
++    """Yield (target_file, added_line) pairs from a unified git patch."""
++    current_file = None
++    for line in patch_path.read_text(encoding="utf-8", errors="replace").splitlines():
++        if line.startswith("+++ b/"):
++            current_file = line[6:]
++            continue
++        if line.startswith("+") and not line.startswith("+++") and current_file:
++            yield current_file, line[1:]
++
++
++def check_unified_vendor_series(root):
++    """Verify three-tier unified trex-llvm patch series & Subtarget isolation."""
++    errors = []
++
++    # 1. Core + all four unified LLVM 24 target families must be present.
++    required_files = (
++        "llvm/include/llvm/IR/IntrinsicsTT.td",
++        "llvm/include/llvm/IR/IntrinsicsRISCVTX.td",
++        "llvm/lib/Target/RISCV/RISCVInstrInfoXTTTensixBH.td",
++        "llvm/lib/Target/RISCV/RISCVInstrRVT.td",
++        "llvm/lib/Target/RISCV/RISCVInstrInfoXSpacemiT.td",
++        "llvm/lib/Target/NVPTX/NVPTXTargetMachine.cpp",
++        "llvm/lib/Object/CMakeLists.txt",
++        "llvm/lib/Target/RISCV/MCTargetDesc/RISCVBaseInfo.h",
++    )
++    for rel in required_files:
++        if not (root / rel).is_file():
++            errors.append(f"Unified trex-llvm required file missing: {rel}")
++
++    # 2. RISCVII::TSFlags 64-bit static_assert guard.
++    base_info = root / "llvm/lib/Target/RISCV/MCTargetDesc/RISCVBaseInfo.h"
++    if base_info.is_file():
++        text = base_info.read_text(encoding="utf-8", errors="replace")
++        if "static_assert(Requires64BitAlignmentShift < 64" not in text:
++            errors.append(
++                "RISCVBaseInfo.h missing static_assert(Requires64BitAlignmentShift < 64)"
++            )
++
++    # 3. Runtime-only LLVMObjectSupport must link ONLY Support.
++    obj_cmake = root / "llvm/lib/Object/CMakeLists.txt"
++    if obj_cmake.is_file():
++        m = re.search(
++            r"add_llvm_component_library\(\s*LLVMObjectSupport\b(.*?)\)",
++            obj_cmake.read_text(encoding="utf-8", errors="replace"),
++            flags=re.DOTALL,
++        )
++        if not m:
++            errors.append(
++                "LLVMObjectSupport target missing from llvm/lib/Object/CMakeLists.txt"
++            )
++        else:
++            block = m.group(1)
++            link_match = re.search(r"LINK_COMPONENTS\s+(.*)", block, flags=re.DOTALL)
++            if not link_match:
++                errors.append("LLVMObjectSupport missing LINK_COMPONENTS")
++            else:
++                comps = link_match.group(1).split()
++                if comps != ["Support"]:
++                    errors.append(
++                        f"LLVMObjectSupport must link ONLY Support, got: {comps}"
++                    )
++
++    # 4. Validate three-tier patch directories and namespace isolation.
++    patches_root = root / "patches"
++    core_patches = sorted((patches_root / "core").glob("*.patch"))
++    tt_patches = sorted((patches_root / "tenstorrent").glob("*.patch"))
++    dayan_patches = sorted((patches_root / "dayan").glob("*.patch"))
++    if not core_patches:
++        errors.append("Missing patches/core/*.patch")
++    if not tt_patches:
++        errors.append("Missing patches/tenstorrent/*.patch")
++    if not dayan_patches:
++        errors.append("Missing patches/dayan/*.patch")
++
++    core_forbidden_path = re.compile(
++        r"(IntrinsicsTT|IntrinsicsRISCVTX|RISCVTensix|RISCVInstrInfoXTTTensix|"
++        r"RISCVInstrRVT|BOSC|bosc)"
++    )
++    core_forbidden_sym = re.compile(
++        r"\b(?:int_tt_|int_riscv_tt_|int_riscv_tx_|"
++        r"FeatureVendorXTTTensix|FeatureVendorZ?TX(?:Base|LSU|Mat|Vec|Macro))\b"
++    )
++    for p in core_patches:
++        for target_file, line in _iter_patch_added_lines(p):
++            if target_file == SELF:
++                continue
++            if core_forbidden_path.search(target_file):
++                errors.append(
++                    f"patches/core/{p.name} touches vendor file: {target_file}"
++                )
++                break
++            if core_forbidden_sym.search(line):
++                errors.append(
++                    f"patches/core/{p.name} introduces vendor symbol in {target_file}: {line.strip()[:80]}"
++                )
++                break
++
++    tt_forbidden_path = re.compile(r"(IntrinsicsRISCVTX|RISCVInstrRVT|BOSC|bosc)")
++    tt_forbidden_sym = re.compile(
++        r"\b(?:int_riscv_tx_|FeatureVendorZ?TX(?:Base|LSU|Mat|Vec|Macro)|"
++        r"HasTX(?:Base|LSU|Mat|Vec|Macro)OrZTX)\b"
++    )
++    for p in tt_patches:
++        for target_file, line in _iter_patch_added_lines(p):
++            if tt_forbidden_path.search(target_file):
++                errors.append(
++                    f"patches/tenstorrent/{p.name} touches non-TT file: {target_file}"
++                )
++                break
++            if tt_forbidden_sym.search(line):
++                errors.append(
++                    f"patches/tenstorrent/{p.name} references non-TT symbol in {target_file}"
++                )
++                break
++
++    dayan_forbidden_path = re.compile(
++        r"(IntrinsicsTT|RISCVTensix|RISCVInstrInfoXTTTensix|BOSC|bosc)"
++    )
++    dayan_forbidden_sym = re.compile(
++        r"\b(?:int_tt_|int_riscv_tt_|FeatureVendorXTTTensix)\b"
++    )
++    for p in dayan_patches:
++        for target_file, line in _iter_patch_added_lines(p):
++            if dayan_forbidden_path.search(target_file):
++                errors.append(
++                    f"patches/dayan/{p.name} touches non-Dayan file: {target_file}"
++                )
++                break
++            if dayan_forbidden_sym.search(line):
++                errors.append(
++                    f"patches/dayan/{p.name} references non-Dayan symbol in {target_file}"
++                )
++                break
++
++    return errors
++
++
+ def main():
+     parser = argparse.ArgumentParser(description=__doc__)
+     parser.add_argument("--bosc", choices=("absent", "present"), required=True)
+@@ -724,6 +862,15 @@ def main():
+         choices=("l0-frozen", "l-bind", "l1-slimmed", "l2-clean"),
+         help="Enforce staged Tensix LLVM middle-end freeze/slimming rules.",
+     )
++    parser.add_argument(
++        "--unified-vendor-series",
++        action="store_true",
++        help=(
++            "Enforce unified trex-llvm three-tier patch isolation "
++            "(patches/{core,tenstorrent,dayan}), RISCV TSFlags guard, "
++            "and LLVMObjectSupport runtime isolation."
++        ),
++    )
+     parser.add_argument(
+         "--freeze-ref",
+         help=(
+@@ -818,6 +965,9 @@ def main():
+             )
+         )
+ 
++    if args.unified_vendor_series:
++        errors.extend(check_unified_vendor_series(root))
++
+     if args.baseline:
+         baseline = git(
+             root, "ls-tree", "-r", "--name-only", args.baseline
+-- 
+2.34.1
+

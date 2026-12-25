@@ -1,0 +1,37 @@
+From 96a21b0a7f0e760112558a69bc7dea62c7f7ce50 Mon Sep 17 00:00:00 2001
+From: Shihao Gao <1574987177@qq.com>
+Date: Sat, 19 Dec 2026 19:01:14 +0000
+Subject: [PATCH 202/202] Align rvt-sfu/lsu invalid MC test checks with LLVM 24
+ diagnostics
+
+---
+ llvm/test/MC/RISCV/rvt-lsu-syntax-invalid.s | 2 +-
+ llvm/test/MC/RISCV/rvt-sfu-invalid.s        | 2 +-
+ 2 files changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/llvm/test/MC/RISCV/rvt-lsu-syntax-invalid.s b/llvm/test/MC/RISCV/rvt-lsu-syntax-invalid.s
+index 17215da0dfd4..208bd33f9c69 100644
+--- a/llvm/test/MC/RISCV/rvt-lsu-syntax-invalid.s
++++ b/llvm/test/MC/RISCV/rvt-lsu-syntax-invalid.s
+@@ -7,6 +7,6 @@
+ tx.lsu.dma.u2u.gs a0, a1, 0
+ 
+ # Gather/scatter are selected by mnemonic suffixes, not extra operands.
+-# CHECK: error: invalid operand for instruction
++# CHECK: error: unexpected extra operand for instruction
+ # CHECK-NEXT: tx.lsu.dma.u2u a0, a1, 0, 1, 1
+ tx.lsu.dma.u2u a0, a1, 0, 1, 1
+diff --git a/llvm/test/MC/RISCV/rvt-sfu-invalid.s b/llvm/test/MC/RISCV/rvt-sfu-invalid.s
+index 373beede3241..dd4a435d0170 100644
+--- a/llvm/test/MC/RISCV/rvt-sfu-invalid.s
++++ b/llvm/test/MC/RISCV/rvt-sfu-invalid.s
+@@ -18,5 +18,5 @@ tx.vec.v.float32.sfu 2, 0, 0
+ tx.vec.v.float32.sfu 0, 32, 0
+ # CHECK: error: immediate must be an integer in the range [0, 7]
+ tx.macro.sfu.log2 a0, a1, 8
+-# CHECK: error: invalid operand for instruction
++# CHECK: error: register must be a GPR
+ tx.macro.sfu.exp2 3, a1, 0
+-- 
+2.34.1
+
