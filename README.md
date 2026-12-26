@@ -63,6 +63,7 @@ cmake --build build/codegen-dev-build --target install --parallel "$(nproc)"
 - Tenstorrent backend: [`Epiler-project/trex-tenstorrent`](https://github.com/Epiler-project/trex-tenstorrent)
 - OpenDayan backend: [`Epiler-project/trex-dayan`](https://github.com/Epiler-project/trex-dayan)
 - SpacemiT K3 backend: [`Epiler-project/trex-spacemit`](https://github.com/Epiler-project/trex-spacemit)
+- BDLv1-mini backend: [`Epiler-project/trex-bdl`](https://github.com/Epiler-project/trex-bdl)
 - Benchmarks, `trex-kernels` & `trex-models`: [`Epiler-project/trex-gym`](https://github.com/Epiler-project/trex-gym)
 - Patch maintenance & upstream rebase policy: [`patches/maintenance.md`](patches/maintenance.md)
 

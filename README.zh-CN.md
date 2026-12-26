@@ -59,6 +59,7 @@ cmake --build build/codegen-dev-build --target install --parallel "$(nproc)"
 - Tenstorrent 后端：[`Epiler-project/trex-tenstorrent`](https://github.com/Epiler-project/trex-tenstorrent)
 - OpenDayan 后端：[`Epiler-project/trex-dayan`](https://github.com/Epiler-project/trex-dayan)
 - SpacemiT K3 后端：[`Epiler-project/trex-spacemit`](https://github.com/Epiler-project/trex-spacemit)
+- BDLv1-mini 后端：[`Epiler-project/trex-bdl`](https://github.com/Epiler-project/trex-bdl)
 - 基准评测、`trex-kernels` 与 `trex-models`：[`Epiler-project/trex-gym`](https://github.com/Epiler-project/trex-gym)
 - 补丁维护与上游 Rebase 策略：[`patches/maintenance.md`](patches/maintenance.md)
 
