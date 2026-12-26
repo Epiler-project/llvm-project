@@ -1,30 +1,139 @@
-From b94dfd64b1fd310169b493396da7c35c90c7cd76 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Shihao Gao <1574987177@qq.com>
-Date: Fri, 25 Dec 2026 08:52:31 +0000
+Date: Sat, 26 Dec 2026 18:35:00 +0000
 Subject: [PATCH] [core/partition-gate] Upgrade check-backend-partition.py to
- v2 unified vendor-series gate
+ v2 unified vendor-series gate with full symbol and file-action audit
 
 ---
- llvm/utils/trex/check-backend-partition.py | 150 +++++++++++++++++++++
- 1 file changed, 150 insertions(+)
+ llvm/utils/trex/check-backend-partition.py | 251 +++++++++++++++++++++++++++++
+ 1 file changed, 251 insertions(+)
 
 diff --git a/llvm/utils/trex/check-backend-partition.py b/llvm/utils/trex/check-backend-partition.py
-index 9210f0f8da55..3359534ef72c 100755
+index 9210f0f8da55..bbca1550c697 100755
 --- a/llvm/utils/trex/check-backend-partition.py
 +++ b/llvm/utils/trex/check-backend-partition.py
-@@ -715,6 +715,144 @@ def check_tensix_stage(root, stage, freeze_ref, merge_base):
+@@ -715,6 +715,245 @@ def check_tensix_stage(root, stage, freeze_ref, merge_base):
      return errors
  
  
-+def _iter_patch_added_lines(patch_path):
-+    """Yield (target_file, added_line) pairs from a unified git patch."""
++def _parse_patch_changes(patch_path):
++    """Parse touched paths (modify/add/delete/rename) and changed lines from a git patch.
++
++    Returns (touched_files, changed_lines) where:
++      - touched_files: list of (path, action) tuples covering diff --git,
++        --- a/, +++ b/, rename from/to, and deleted/new file headers.
++      - changed_lines: list of (file_path, sign, text) tuples for '+' and '-'
++        hunk lines (excluding '+++' / '---' headers).
++    """
++    touched = []
++    seen_touched = set()
++    changed_lines = []
++    current_old = None
++    current_new = None
 +    current_file = None
++    is_deleted = False
++
++    def record(path, action):
++        if not path or path == "/dev/null":
++            return
++        key = (path, action)
++        if key not in seen_touched:
++            seen_touched.add(key)
++            touched.append(key)
++
 +    for line in patch_path.read_text(encoding="utf-8", errors="replace").splitlines():
-+        if line.startswith("+++ b/"):
-+            current_file = line[6:]
++        if line.startswith("diff --git "):
++            m = re.match(r"^diff --git a/(.*) b/(.*)$", line)
++            current_old = m.group(1) if m else None
++            current_new = m.group(2) if m else None
++            current_file = current_new or current_old
++            is_deleted = False
++            if current_old:
++                record(current_old, "diff")
++            if current_new and current_new != current_old:
++                record(current_new, "diff")
 +            continue
-+        if line.startswith("+") and not line.startswith("+++") and current_file:
-+            yield current_file, line[1:]
++        if line.startswith("deleted file mode "):
++            is_deleted = True
++            if current_old:
++                record(current_old, "delete")
++            continue
++        if line.startswith("rename from "):
++            old_p = line[len("rename from "):]
++            current_old = old_p
++            record(old_p, "rename-from")
++            continue
++        if line.startswith("rename to "):
++            new_p = line[len("rename to "):]
++            current_new = new_p
++            current_file = new_p
++            record(new_p, "rename-to")
++            continue
++        if line.startswith("--- "):
++            raw = line[4:].split("\t", 1)[0]
++            if raw.startswith("a/"):
++                current_old = raw[2:]
++                record(current_old, "delete" if is_deleted else "modify")
++                if not current_file or is_deleted:
++                    current_file = current_old
++            continue
++        if line.startswith("+++ "):
++            raw = line[4:].split("\t", 1)[0]
++            if raw.startswith("b/"):
++                current_new = raw[2:]
++                current_file = current_new
++                record(current_new, "modify")
++            elif raw == "/dev/null" and current_old:
++                record(current_old, "delete")
++                current_file = current_old
++            continue
++        if current_file and line.startswith("+") and not line.startswith("+++"):
++            changed_lines.append((current_file, "+", line[1:]))
++        elif current_file and line.startswith("-") and not line.startswith("---"):
++            changed_lines.append((current_file, "-", line[1:]))
++
++    return touched, changed_lines
++
++
++# Exclusive vendor-owned path patterns (must never be touched/deleted/renamed by
++# another patch tier; legitimate shared upstream files such as RISCVFeatures.td,
++# RISCVInstrInfo.td, RISCVAsmPrinter.cpp, RISCVDisassembler.cpp, RISCVBaseInfo.h,
++# RISCVAsmParser.cpp, RISCVISelLowering.cpp, IntrinsicsRISCV.td, etc. do not match).
++TENSIX_OWNED_PATH_RE = re.compile(
++    r"(?:IntrinsicsTT\.td|RISCVTensix|RISCVInstrInfoXTTTensix|"
++    r"RISCVInstrInfoTensix|RISCVRegisterInfoTensix|"
++    r"/(?:tensix|xtttensix)[^/]*$)",
++    re.IGNORECASE,
++)
++DAYAN_OWNED_PATH_RE = re.compile(
++    r"(?:IntrinsicsRISCVTX\.td|RISCVInstrRVT\.td|rvt_intrinsics\.h|/rvt-[^/]+$)"
++)
++SPACEMIT_OWNED_PATH_RE = re.compile(
++    r"(?:RISCVInstrInfoXSpacemiT\.td|/(?:xsmt|spacemit)[^/]*$)",
++    re.IGNORECASE,
++)
++BOSC_OWNED_PATH_RE = re.compile(r"(?:BOSC|bosc|XBOSC)")
++
++# Full-coverage symbol regexes covering TableGen-generated uppercase/lowercase
++# Feature/Has/has predicates, intrinsic prefixes, and pass/class identifiers.
++TENSIX_SYM_RE = re.compile(
++    r"\b(?:"
++    r"int_tt_\w*|"
++    r"int_riscv_tt_\w*|"
++    r"(?:Feature|[Hh]as)VendorXTTTensix\w*|"
++    r"RISCVTensix\w*"
++    r")\b"
++)
++DAYAN_SYM_RE = re.compile(
++    r"\b(?:"
++    r"int_riscv_tx_\w*|"
++    r"(?:Feature|[Hh]as)VendorZ?TX\w*|"
++    r"[Hh]asZ?TX(?:Base|LSU|Mat|Vec|Macro)"
++    r"(?:OrZTX(?:Base|LSU|Mat|Vec|Macro))?"
++    r")\b"
++)
++SPACEMIT_SYM_RE = re.compile(r"\b(?:Feature|[Hh]as)VendorXSMT\w*\b")
++BOSC_SYM_RE = re.compile(r"(?:\b(?:BOSC|bosc|XBOSC)\w*\b|BOSC|bosc|XBOSC)")
 +
 +
 +def check_unified_vendor_series(root):
@@ -91,65 +200,57 @@ index 9210f0f8da55..3359534ef72c 100755
 +    if not dayan_patches:
 +        errors.append("Missing patches/dayan/*.patch")
 +
-+    core_forbidden_path = re.compile(
-+        r"(IntrinsicsTT|IntrinsicsRISCVTX|RISCVTensix|RISCVInstrInfoXTTTensix|"
-+        r"RISCVInstrRVT|BOSC|bosc)"
++    tier_rules = (
++        (
++            "core",
++            core_patches,
++            (TENSIX_OWNED_PATH_RE, DAYAN_OWNED_PATH_RE, SPACEMIT_OWNED_PATH_RE, BOSC_OWNED_PATH_RE),
++            (TENSIX_SYM_RE, DAYAN_SYM_RE, SPACEMIT_SYM_RE, BOSC_SYM_RE),
++            True,   # allow SELF symbol definitions in core partition-gate patch
++        ),
++        (
++            "tenstorrent",
++            tt_patches,
++            (DAYAN_OWNED_PATH_RE, SPACEMIT_OWNED_PATH_RE, BOSC_OWNED_PATH_RE),
++            (DAYAN_SYM_RE, SPACEMIT_SYM_RE, BOSC_SYM_RE),
++            False,
++        ),
++        (
++            "dayan",
++            dayan_patches,
++            (TENSIX_OWNED_PATH_RE, SPACEMIT_OWNED_PATH_RE, BOSC_OWNED_PATH_RE),
++            (TENSIX_SYM_RE, SPACEMIT_SYM_RE, BOSC_SYM_RE),
++            False,
++        ),
 +    )
-+    core_forbidden_sym = re.compile(
-+        r"\b(?:int_tt_|int_riscv_tt_|int_riscv_tx_|"
-+        r"FeatureVendorXTTTensix|FeatureVendorZ?TX(?:Base|LSU|Mat|Vec|Macro))\b"
-+    )
-+    for p in core_patches:
-+        for target_file, line in _iter_patch_added_lines(p):
-+            if target_file == SELF:
-+                continue
-+            if core_forbidden_path.search(target_file):
-+                errors.append(
-+                    f"patches/core/{p.name} touches vendor file: {target_file}"
-+                )
-+                break
-+            if core_forbidden_sym.search(line):
-+                errors.append(
-+                    f"patches/core/{p.name} introduces vendor symbol in {target_file}: {line.strip()[:80]}"
-+                )
-+                break
 +
-+    tt_forbidden_path = re.compile(r"(IntrinsicsRISCVTX|RISCVInstrRVT|BOSC|bosc)")
-+    tt_forbidden_sym = re.compile(
-+        r"\b(?:int_riscv_tx_|FeatureVendorZ?TX(?:Base|LSU|Mat|Vec|Macro)|"
-+        r"HasTX(?:Base|LSU|Mat|Vec|Macro)OrZTX)\b"
-+    )
-+    for p in tt_patches:
-+        for target_file, line in _iter_patch_added_lines(p):
-+            if tt_forbidden_path.search(target_file):
-+                errors.append(
-+                    f"patches/tenstorrent/{p.name} touches non-TT file: {target_file}"
-+                )
-+                break
-+            if tt_forbidden_sym.search(line):
-+                errors.append(
-+                    f"patches/tenstorrent/{p.name} references non-TT symbol in {target_file}"
-+                )
-+                break
-+
-+    dayan_forbidden_path = re.compile(
-+        r"(IntrinsicsTT|RISCVTensix|RISCVInstrInfoXTTTensix|BOSC|bosc)"
-+    )
-+    dayan_forbidden_sym = re.compile(
-+        r"\b(?:int_tt_|int_riscv_tt_|FeatureVendorXTTTensix)\b"
-+    )
-+    for p in dayan_patches:
-+        for target_file, line in _iter_patch_added_lines(p):
-+            if dayan_forbidden_path.search(target_file):
-+                errors.append(
-+                    f"patches/dayan/{p.name} touches non-Dayan file: {target_file}"
-+                )
-+                break
-+            if dayan_forbidden_sym.search(line):
-+                errors.append(
-+                    f"patches/dayan/{p.name} references non-Dayan symbol in {target_file}"
-+                )
-+                break
++    for tier_name, patches, forbidden_paths, forbidden_syms, allow_self_syms in tier_rules:
++        for p in patches:
++            touched, changed_lines = _parse_patch_changes(p)
++            for path, action in touched:
++                if not allow_self_syms and path == SELF:
++                    errors.append(
++                        f"patches/{tier_name}/{p.name} modifies partition gate ({action}): {path}"
++                    )
++                    continue
++                if allow_self_syms and path == SELF and action in ("delete", "rename-from", "rename-to"):
++                    errors.append(
++                        f"patches/{tier_name}/{p.name} deletes/renames partition gate ({action}): {path}"
++                    )
++                    continue
++                if any(rx.search(path) for rx in forbidden_paths):
++                    errors.append(
++                        f"patches/{tier_name}/{p.name} touches forbidden vendor file ({action}): {path}"
++                    )
++            for target_file, sign, line in changed_lines:
++                if allow_self_syms and target_file == SELF:
++                    continue
++                if any(rx.search(line) for rx in forbidden_syms):
++                    errors.append(
++                        f"patches/{tier_name}/{p.name} references forbidden vendor symbol "
++                        f"({sign}) in {target_file}: {line.strip()[:80]}"
++                    )
++                    break
 +
 +    return errors
 +
@@ -157,7 +258,7 @@ index 9210f0f8da55..3359534ef72c 100755
  def main():
      parser = argparse.ArgumentParser(description=__doc__)
      parser.add_argument("--bosc", choices=("absent", "present"), required=True)
-@@ -724,6 +862,15 @@ def main():
+@@ -724,6 +963,15 @@ def main():
          choices=("l0-frozen", "l-bind", "l1-slimmed", "l2-clean"),
          help="Enforce staged Tensix LLVM middle-end freeze/slimming rules.",
      )
@@ -173,7 +274,7 @@ index 9210f0f8da55..3359534ef72c 100755
      parser.add_argument(
          "--freeze-ref",
          help=(
-@@ -818,6 +965,9 @@ def main():
+@@ -818,6 +1066,9 @@ def main():
              )
          )
  
@@ -184,5 +285,4 @@ index 9210f0f8da55..3359534ef72c 100755
          baseline = git(
              root, "ls-tree", "-r", "--name-only", args.baseline
 -- 
-2.34.1
-
+2.43.0
