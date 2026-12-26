@@ -715,22 +715,122 @@ def check_tensix_stage(root, stage, freeze_ref, merge_base):
     return errors
 
 
-def _parse_patch_changes(patch_path):
-    """Parse touched paths (modify/add/delete/rename) and changed lines from a git patch.
+def _unquote_git_path(raw):
+    """Decode Git C-style quoted paths (e.g. octal escapes) and return plain str."""
+    if len(raw) >= 2 and raw[0] == '"' and raw[-1] == '"':
+        inner = raw[1:-1]
+        out = bytearray()
+        i = 0
+        n = len(inner)
+        esc_map = {
+            "a": 7, "b": 8, "f": 12, "n": 10, "r": 13, "t": 9, "v": 11,
+            "\\": ord("\\"), '"': ord('"'),
+        }
+        while i < n:
+            ch = inner[i]
+            if ch != "\\":
+                out.extend(ch.encode("utf-8"))
+                i += 1
+                continue
+            i += 1
+            if i >= n:
+                return None
+            nxt = inner[i]
+            if nxt in esc_map:
+                out.append(esc_map[nxt])
+                i += 1
+            elif "0" <= nxt <= "7":
+                oct_digits = nxt
+                i += 1
+                for _ in range(2):
+                    if i < n and "0" <= inner[i] <= "7":
+                        oct_digits += inner[i]
+                        i += 1
+                    else:
+                        break
+                out.append(int(oct_digits, 8) & 0xFF)
+            else:
+                out.extend(nxt.encode("utf-8"))
+                i += 1
+        return out.decode("utf-8", errors="surrogateescape")
+    return raw
 
-    Returns (touched_files, changed_lines) where:
+
+def _normalize_git_diff_path(raw):
+    """Strip standard or custom Git diff prefixes (a/, b/, old/, new/, i/, w/, c/, o/)."""
+    raw = raw.strip()
+    if raw == "/dev/null":
+        return "/dev/null"
+    path = _unquote_git_path(raw)
+    if path is None or not path:
+        return None
+    for prefix in ("a/", "b/", "old/", "new/", "i/", "w/", "c/", "o/"):
+        if path.startswith(prefix):
+            return path[len(prefix):]
+    return path
+
+
+def _split_diff_git_tokens(rest):
+    """Split the two path tokens after 'diff --git ' honoring Git quoting."""
+    tokens = []
+    i = 0
+    n = len(rest)
+    while i < n:
+        while i < n and rest[i] == " ":
+            i += 1
+        if i >= n:
+            break
+        if rest[i] == '"':
+            j = i + 1
+            while j < n:
+                if rest[j] == "\\":
+                    j += 2
+                elif rest[j] == '"':
+                    j += 1
+                    break
+                else:
+                    j += 1
+            tokens.append(rest[i:j])
+            i = j
+        else:
+            j = i
+            while j < n and rest[j] != " ":
+                j += 1
+            tokens.append(rest[i:j])
+            i = j
+    if len(tokens) == 2:
+        return tokens[0], tokens[1]
+    # Fallback for unquoted paths containing spaces with known prefixes.
+    m = re.match(r"^((?:a|old|i|c|o)/.+?) ((?:b|new|w|c|o)/.+)$", rest)
+    if m:
+        return m.group(1), m.group(2)
+    return None, None
+
+
+HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+
+
+def _parse_patch_changes(patch_path):
+    """Parse a git format-patch file with strict hunk-boundary tracking.
+
+    Returns (touched_files, changed_lines, parse_errors) where:
       - touched_files: list of (path, action) tuples covering diff --git,
-        --- a/, +++ b/, rename from/to, and deleted/new file headers.
+        ---, +++, rename from/to, and deleted/new file headers (outside hunks).
       - changed_lines: list of (file_path, sign, text) tuples for '+' and '-'
-        hunk lines (excluding '+++' / '---' headers).
+        hunk payload lines strictly inside @@ ... @@ hunks.
+      - parse_errors: list of unparsed header errors (fail closed).
     """
     touched = []
     seen_touched = set()
     changed_lines = []
+    parse_errors = []
     current_old = None
     current_new = None
     current_file = None
     is_deleted = False
+    in_hunk = False
+    old_rem = 0
+    new_rem = 0
 
     def record(path, action):
         if not path or path == "/dev/null":
@@ -740,11 +840,47 @@ def _parse_patch_changes(patch_path):
             seen_touched.add(key)
             touched.append(key)
 
-    for line in patch_path.read_text(encoding="utf-8", errors="replace").splitlines():
+    for line_no, line in enumerate(
+        patch_path.read_text(encoding="utf-8", errors="replace").splitlines(), 1
+    ):
+        if in_hunk:
+            if line.startswith("\\ "):
+                continue
+            if line.startswith("+"):
+                if current_file:
+                    changed_lines.append((current_file, "+", line[1:]))
+                new_rem -= 1
+            elif line.startswith("-"):
+                if current_file:
+                    changed_lines.append((current_file, "-", line[1:]))
+                old_rem -= 1
+            elif line.startswith(" ") or line == "":
+                old_rem -= 1
+                new_rem -= 1
+            else:
+                parse_errors.append(
+                    f"{patch_path.name}:{line_no}: malformed hunk payload line"
+                )
+                in_hunk = False
+            if old_rem <= 0 and new_rem <= 0:
+                in_hunk = False
+            continue
+
+        hm = HUNK_HEADER_RE.match(line)
+        if hm:
+            old_rem = int(hm.group(2)) if hm.group(2) is not None else 1
+            new_rem = int(hm.group(4)) if hm.group(4) is not None else 1
+            in_hunk = (old_rem > 0 or new_rem > 0)
+            continue
+
         if line.startswith("diff --git "):
-            m = re.match(r"^diff --git a/(.*) b/(.*)$", line)
-            current_old = m.group(1) if m else None
-            current_new = m.group(2) if m else None
+            tok_old, tok_new = _split_diff_git_tokens(line[len("diff --git "):])
+            current_old = _normalize_git_diff_path(tok_old) if tok_old else None
+            current_new = _normalize_git_diff_path(tok_new) if tok_new else None
+            if not current_old or not current_new:
+                parse_errors.append(
+                    f"{patch_path.name}:{line_no}: unparsed diff --git header: {line[:80]}"
+                )
             current_file = current_new or current_old
             is_deleted = False
             if current_old:
@@ -758,40 +894,52 @@ def _parse_patch_changes(patch_path):
                 record(current_old, "delete")
             continue
         if line.startswith("rename from "):
-            old_p = line[len("rename from "):]
-            current_old = old_p
-            record(old_p, "rename-from")
+            old_p = _unquote_git_path(line[len("rename from "):].strip())
+            if not old_p:
+                parse_errors.append(f"{patch_path.name}:{line_no}: unparsed rename from")
+            else:
+                current_old = old_p
+                record(old_p, "rename-from")
             continue
         if line.startswith("rename to "):
-            new_p = line[len("rename to "):]
-            current_new = new_p
-            current_file = new_p
-            record(new_p, "rename-to")
+            new_p = _unquote_git_path(line[len("rename to "):].strip())
+            if not new_p:
+                parse_errors.append(f"{patch_path.name}:{line_no}: unparsed rename to")
+            else:
+                current_new = new_p
+                current_file = new_p
+                record(new_p, "rename-to")
             continue
         if line.startswith("--- "):
-            raw = line[4:].split("\t", 1)[0]
-            if raw.startswith("a/"):
-                current_old = raw[2:]
+            raw = line[4:].split("\t", 1)[0].strip()
+            if raw == "/dev/null":
+                continue
+            norm = _normalize_git_diff_path(raw)
+            if not norm:
+                parse_errors.append(f"{patch_path.name}:{line_no}: unparsed --- header")
+            else:
+                current_old = norm
                 record(current_old, "delete" if is_deleted else "modify")
                 if not current_file or is_deleted:
                     current_file = current_old
             continue
         if line.startswith("+++ "):
-            raw = line[4:].split("\t", 1)[0]
-            if raw.startswith("b/"):
-                current_new = raw[2:]
+            raw = line[4:].split("\t", 1)[0].strip()
+            if raw == "/dev/null":
+                if current_old:
+                    record(current_old, "delete")
+                    current_file = current_old
+                continue
+            norm = _normalize_git_diff_path(raw)
+            if not norm:
+                parse_errors.append(f"{patch_path.name}:{line_no}: unparsed +++ header")
+            else:
+                current_new = norm
                 current_file = current_new
                 record(current_new, "modify")
-            elif raw == "/dev/null" and current_old:
-                record(current_old, "delete")
-                current_file = current_old
             continue
-        if current_file and line.startswith("+") and not line.startswith("+++"):
-            changed_lines.append((current_file, "+", line[1:]))
-        elif current_file and line.startswith("-") and not line.startswith("---"):
-            changed_lines.append((current_file, "-", line[1:]))
 
-    return touched, changed_lines
+    return touched, changed_lines, parse_errors
 
 
 # Exclusive vendor-owned path patterns (must never be touched/deleted/renamed by
@@ -801,38 +949,73 @@ def _parse_patch_changes(patch_path):
 TENSIX_OWNED_PATH_RE = re.compile(
     r"(?:IntrinsicsTT\.td|RISCVTensix|RISCVInstrInfoXTTTensix|"
     r"RISCVInstrInfoTensix|RISCVRegisterInfoTensix|"
-    r"/(?:tensix|xtttensix)[^/]*$)",
+    r"/(?:tensix|xtttensix|tt-|trex-explicit-replay-)[^/]*$)",
     re.IGNORECASE,
 )
 DAYAN_OWNED_PATH_RE = re.compile(
     r"(?:IntrinsicsRISCVTX\.td|RISCVInstrRVT\.td|rvt_intrinsics\.h|/rvt-[^/]+$)"
 )
 SPACEMIT_OWNED_PATH_RE = re.compile(
-    r"(?:RISCVInstrInfoXSpacemiT\.td|/(?:xsmt|spacemit)[^/]*$)",
+    r"(?:RISCVInstrInfoXSpacemiT\.td|RISCVInstrFormatsSpacemit\w*\.td|"
+    r"RISCVSchedSpacemit\w*\.td|/(?:xsmt|spacemit)[^/]*$)",
     re.IGNORECASE,
 )
-BOSC_OWNED_PATH_RE = re.compile(r"(?:BOSC|bosc|XBOSC)")
+NVPTX_OWNED_PATH_RE = re.compile(
+    r"(?:(?:^|/)llvm/lib/Target/NVPTX/|(?:^|/)llvm/test/(?:CodeGen|MC)/NVPTX/|"
+    r"IntrinsicsNVVM\.td|NVVMDialect)"
+)
+BOSC_OWNED_PATH_RE = re.compile(r"(?:BOSC|XBOSC)", re.IGNORECASE)
 
 # Full-coverage symbol regexes covering TableGen-generated uppercase/lowercase
-# Feature/Has/has predicates, intrinsic prefixes, and pass/class identifiers.
+# Feature/Has/has predicates, intrinsic prefixes, generated intrinsic/builtin IDs,
+# dotted LLVM IR names, raw feature flags, vendor includes, and pass/helper IDs.
 TENSIX_SYM_RE = re.compile(
-    r"\b(?:"
-    r"int_tt_\w*|"
-    r"int_riscv_tt_\w*|"
-    r"(?:Feature|[Hh]as)VendorXTTTensix\w*|"
-    r"RISCVTensix\w*"
-    r")\b"
+    r"(?:"
+    r"\bint_tt_\w*\b|"
+    r"\bint_riscv_tt_\w*\b|"
+    r"\bIntrinsic::tt_(?:wh|bh)_\w*\b|"
+    r"\bllvm\.tt\.(?:wh|bh)\.\w*\b|"
+    r"\bIntrinsicsTT\.td\b|"
+    r"\bcreateRISCVTensix\w*\b|"
+    r"\b(?:Feature|[Hh]as)VendorXTTTensix\w*\b|"
+    r"\bRISCVTensix\w*\b|"
+    r"(?<![A-Za-z0-9_])[+-](?i:xtttensix(?:wh|bh)?)\b"
+    r")"
 )
 DAYAN_SYM_RE = re.compile(
-    r"\b(?:"
-    r"int_riscv_tx_\w*|"
-    r"(?:Feature|[Hh]as)VendorZ?TX\w*|"
-    r"[Hh]asZ?TX(?:Base|LSU|Mat|Vec|Macro)"
-    r"(?:OrZTX(?:Base|LSU|Mat|Vec|Macro))?"
-    r")\b"
+    r"(?:"
+    r"\bint_riscv_tx_\w*\b|"
+    r"\bIntrinsic::riscv_tx_\w*\b|"
+    r"\bllvm\.riscv\.tx\.\w*\b|"
+    r"\bBI__builtin_riscv_tx_\w*\b|"
+    r"\bdecodeRVT\w*\b|"
+    r"\bRISCVInstrRVT\.td\b|"
+    r"\bIntrinsicsRISCVTX\.td\b|"
+    r"\b(?:Feature|[Hh]as)VendorZ?TX\w*\b|"
+    r"\b[Hh]asZ?TX(?:Base|LSU|Mat|Vec|Macro)"
+    r"(?:OrZTX(?:Base|LSU|Mat|Vec|Macro))?\b|"
+    r"(?<![A-Za-z0-9_])[+-](?i:z?tx(?:base|lsu|mat|vec|macro))\b"
+    r")"
 )
-SPACEMIT_SYM_RE = re.compile(r"\b(?:Feature|[Hh]as)VendorXSMT\w*\b")
-BOSC_SYM_RE = re.compile(r"(?:\b(?:BOSC|bosc|XBOSC)\w*\b|BOSC|bosc|XBOSC)")
+SPACEMIT_SYM_RE = re.compile(
+    r"(?:"
+    r"\b(?:Feature|[Hh]as)VendorXSMT\w*\b|"
+    r"\bDecoderTableXSMT\w*\b|"
+    r"\bRISCVInstrInfoXSpacemiT\.td\b|"
+    r"\bRISCVInstrFormatsSpacemit\w*\.td\b|"
+    r"\bRISCVSchedSpacemit\w*\.td\b|"
+    r"(?<![A-Za-z0-9_])[+-](?i:xsmtvdotii)\b"
+    r")"
+)
+NVPTX_SYM_RE = re.compile(
+    r"(?:"
+    r"\bNVPTXTargetMachine\b|"
+    r"\bNVPTXSubtarget\b|"
+    r"\bIntrinsicsNVVM\.td\b|"
+    r"\bllvm\.nvvm\.\w*\b"
+    r")"
+)
+BOSC_SYM_RE = re.compile(r"(?:(?:Feature|[Hh]as)VendorX?BOSC\w*|\bX?BOSC\w*)", re.IGNORECASE)
 
 
 def check_unified_vendor_series(root):
@@ -903,29 +1086,43 @@ def check_unified_vendor_series(root):
         (
             "core",
             core_patches,
-            (TENSIX_OWNED_PATH_RE, DAYAN_OWNED_PATH_RE, SPACEMIT_OWNED_PATH_RE, BOSC_OWNED_PATH_RE),
-            (TENSIX_SYM_RE, DAYAN_SYM_RE, SPACEMIT_SYM_RE, BOSC_SYM_RE),
+            (
+                TENSIX_OWNED_PATH_RE,
+                DAYAN_OWNED_PATH_RE,
+                SPACEMIT_OWNED_PATH_RE,
+                NVPTX_OWNED_PATH_RE,
+                BOSC_OWNED_PATH_RE,
+            ),
+            (
+                TENSIX_SYM_RE,
+                DAYAN_SYM_RE,
+                SPACEMIT_SYM_RE,
+                NVPTX_SYM_RE,
+                BOSC_SYM_RE,
+            ),
             True,   # allow SELF symbol definitions in core partition-gate patch
         ),
         (
             "tenstorrent",
             tt_patches,
-            (DAYAN_OWNED_PATH_RE, SPACEMIT_OWNED_PATH_RE, BOSC_OWNED_PATH_RE),
-            (DAYAN_SYM_RE, SPACEMIT_SYM_RE, BOSC_SYM_RE),
+            (DAYAN_OWNED_PATH_RE, SPACEMIT_OWNED_PATH_RE, NVPTX_OWNED_PATH_RE, BOSC_OWNED_PATH_RE),
+            (DAYAN_SYM_RE, SPACEMIT_SYM_RE, NVPTX_SYM_RE, BOSC_SYM_RE),
             False,
         ),
         (
             "dayan",
             dayan_patches,
-            (TENSIX_OWNED_PATH_RE, SPACEMIT_OWNED_PATH_RE, BOSC_OWNED_PATH_RE),
-            (TENSIX_SYM_RE, SPACEMIT_SYM_RE, BOSC_SYM_RE),
+            (TENSIX_OWNED_PATH_RE, SPACEMIT_OWNED_PATH_RE, NVPTX_OWNED_PATH_RE, BOSC_OWNED_PATH_RE),
+            (TENSIX_SYM_RE, SPACEMIT_SYM_RE, NVPTX_SYM_RE, BOSC_SYM_RE),
             False,
         ),
     )
 
     for tier_name, patches, forbidden_paths, forbidden_syms, allow_self_syms in tier_rules:
         for p in patches:
-            touched, changed_lines = _parse_patch_changes(p)
+            touched, changed_lines, parse_errors = _parse_patch_changes(p)
+            for pe in parse_errors:
+                errors.append(f"patches/{tier_name}/{pe}")
             for path, action in touched:
                 if not allow_self_syms and path == SELF:
                     errors.append(

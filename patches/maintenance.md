@@ -51,6 +51,7 @@ When advancing `trex-llvm` to a newer upstream LLVM commit `<NEW_UPSTREAM_SHA>`:
    - Verify `static_assert(Requires64BitAlignmentShift < 64)` holds on the new `RISCVBaseInfo.h`.
 3. **Regenerate Patches & Verify Zero-Diff Replay**:
    - Export updated `patches/core/`, `patches/tenstorrent/`, and `patches/dayan/` series.
-   - Verify detached `git am` replay inside `build/.tmp/` (never `/tmp`) has zero diff against `HEAD` compiler sources and passes `check-backend-partition.py --bosc absent --tensix-stage l2-clean --unified-vendor-series`.
+   - Verify detached `git am` replay inside `build/.tmp/` (never `/tmp`) has zero diff against `HEAD` compiler sources (`llvm/`, `mlir/`, `clang/`, `lld/`, `cmake/`, `third-party/`).
+   - Because the detached replay worktree only contains replayed upstream + compiler commits (not the tracked `patches/` archive itself), expose the original `patches/{core,tenstorrent,dayan}/` directory inside the detached worktree (e.g., `ln -s "$PWD/patches" "$WORKTREE/patches"` or copy before running) and then run `python3 "$WORKTREE/llvm/utils/trex/check-backend-partition.py" --bosc absent --tensix-stage l2-clean --unified-vendor-series --repo-root "$WORKTREE"`.
 4. **Downstream Coordination**:
    - Bump `third_party/llvm-project` and `third_party/source-lock.json` in `trex-core`, rebuild `TReX::CompilerLLVM` + `TReX::LLD` once, republish `compiler_sdk_identity_sha256`, and revalidate downstream `DirectCoreLLVM` plugins (`trex-nvgpu`, `trex-tenstorrent`, `trex-dayan`, `trex-spacemit`) and `ExternalTrexBc` (`demo_backend_plugin`).
