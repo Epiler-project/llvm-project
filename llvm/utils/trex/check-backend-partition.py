@@ -956,8 +956,9 @@ DAYAN_OWNED_PATH_RE = re.compile(
     r"(?:IntrinsicsRISCVTX\.td|RISCVInstrRVT\.td|rvt_intrinsics\.h|/rvt-[^/]+$)"
 )
 SPACEMIT_OWNED_PATH_RE = re.compile(
-    r"(?:RISCVInstrInfoXSpacemiT\.td|RISCVInstrFormatsSpacemit\w*\.td|"
-    r"RISCVSchedSpacemit\w*\.td|/(?:xsmt|spacemit)[^/]*$)",
+    r"(?:IntrinsicsRISCVXSpacemiT\.td|RISCVInstrInfoXSpacemiT\.td|"
+    r"RISCVInstrFormatsSpacemit\w*\.td|"
+    r"RISCVSchedSpacemit\w*\.td|/(?:xsmt|spacemit|trex-spacemit-)[^/]*$)",
     re.IGNORECASE,
 )
 NVPTX_OWNED_PATH_RE = re.compile(
@@ -999,12 +1000,20 @@ DAYAN_SYM_RE = re.compile(
 )
 SPACEMIT_SYM_RE = re.compile(
     r"(?:"
+    r"\bint_riscv_smt_\w*\b|"
+    r"\bIntrinsic::riscv_smt_\w*\b|"
+    r"\bllvm\.riscv\.smt\.\w*\b|"
+    r"\bIntrinsicsRISCVXSpacemiT\.td\b|"
+    r"\bSpacemitA100Model\b|"
+    r"\bPseudoSMT_\w*\b|"
+    r"\bSMT_V\w*\b|"
+    r"\bZZZ_VRSMT\w*\b|"
     r"\b(?:Feature|[Hh]as)VendorXSMT\w*\b|"
     r"\bDecoderTableXSMT\w*\b|"
     r"\bRISCVInstrInfoXSpacemiT\.td\b|"
     r"\bRISCVInstrFormatsSpacemit\w*\.td\b|"
     r"\bRISCVSchedSpacemit\w*\.td\b|"
-    r"(?<![A-Za-z0-9_])[+-](?i:xsmtvdotii)\b"
+    r"(?<![A-Za-z0-9_])[+-](?i:xsmtvdot(?:ii)?)\b"
     r")"
 )
 NVPTX_SYM_RE = re.compile(

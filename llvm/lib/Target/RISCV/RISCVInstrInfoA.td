@@ -99,6 +99,10 @@ let Predicates = [HasStdExtZalrsc, IsRV64] in {
 defm LR_D       : LR_r_aq_rl<0b011, "lr.d">, Sched<[WriteAtomicLDD, ReadAtomicLDD]>;
 defm SC_D       : SC_r_aq_rl<0b011, "sc.d">,
                   Sched<[WriteAtomicSTD, ReadAtomicSTD, ReadAtomicSTD]>;
+
+let isCodeGenOnly = 1, hasSideEffects = 1, mayLoad = 1, mayStore = 1 in
+def LR_D_INTR   : LR_r<0, 0, 0b011, "lr.d">, Sched<[WriteAtomicLDD, ReadAtomicLDD]>;
+def : Pat<(i64 (int_riscv_lr_d GPR:$rs1)), (LR_D_INTR GPR:$rs1)>;
 } // Predicates = [HasStdExtZalrsc, IsRV64]
 
 let Predicates = [HasStdExtZaamo, IsRV64] in {

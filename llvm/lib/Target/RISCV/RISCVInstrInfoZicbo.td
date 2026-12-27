@@ -49,9 +49,15 @@ class Prefetch_ri<bits<5> optype, string opcodestr>
 //===----------------------------------------------------------------------===//
 
 let Predicates = [HasStdExtZicbom] in {
+let hasSideEffects = 1, mayLoad = 1, mayStore = 1 in {
 def CBO_CLEAN : CBO_r<0b000000000001, "cbo.clean">, Sched<[]>;
 def CBO_FLUSH : CBO_r<0b000000000010, "cbo.flush">, Sched<[]>;
 def CBO_INVAL : CBO_r<0b000000000000, "cbo.inval">, Sched<[]>;
+}
+
+def : Pat<(int_riscv_zicbom_clean GPR:$rs1), (CBO_CLEAN GPR:$rs1)>;
+def : Pat<(int_riscv_zicbom_flush GPR:$rs1), (CBO_FLUSH GPR:$rs1)>;
+def : Pat<(int_riscv_zicbom_inval GPR:$rs1), (CBO_INVAL GPR:$rs1)>;
 } // Predicates = [HasStdExtZicbom]
 
 let Predicates = [HasStdExtZicboz] in {

@@ -986,6 +986,25 @@ def UNIMP : RVInstI<0b001, OPC_SYSTEM, (outs), (ins), "unimp", "">,
 
 } // hasSideEffects = 1, mayLoad = 0, mayStore = 0
 
+let isCodeGenOnly = 1, hasSideEffects = 1, mayLoad = 1, mayStore = 1 in
+def FENCE_INTR : RVInstI<0b000, OPC_MISC_MEM, (outs),
+                         (ins fencearg:$pred, fencearg:$succ),
+                         "fence", "$pred, $succ">, Sched<[]> {
+  bits<4> pred;
+  bits<4> succ;
+
+  let rs1 = 0;
+  let rd = 0;
+  let imm12 = {0b0000,pred,succ};
+}
+
+def fence_imm32 : TImmLeaf<i32, [{ return isUInt<4>(Imm); }]>;
+def fence_imm32_to_xlen : SDNodeXForm<timm, [{
+  return CurDAG->getTargetConstant(N->getZExtValue(), SDLoc(N), Subtarget->getXLenVT());
+}]>;
+def : Pat<(int_riscv_fence fence_imm32:$pred, fence_imm32:$succ),
+          (FENCE_INTR (fence_imm32_to_xlen $pred), (fence_imm32_to_xlen $succ))>;
+
 def CSRRW : CSR_ir<0b001, "csrrw">;
 def CSRRS : CSR_ir<0b010, "csrrs">;
 def CSRRC : CSR_ir<0b011, "csrrc">;

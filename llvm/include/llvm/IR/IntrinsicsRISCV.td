@@ -144,6 +144,22 @@ let TargetPrefix = "riscv" in {
                                        ImmArg<ArgIndex<0>>,
                                        ImmArg<ArgIndex<1>>]>;
 
+  // Standard RVA23 system/cache/sync intrinsics (Zicbom, Zawrs, Zalrsc, explicit I/O fence).
+  // Use `Intrinsic` (not `DefaultAttrsIntrinsic`) with conservative memory + side-effect
+  // semantics so `-O3` never assumes `nosync`/`willreturn`, never deletes/hoists `lr.d`
+  // reservations, never DSEs stores preceding `cbo.clean`/`cbo.flush`, and never reorders
+  // memory ops across `fence`/`wrs.*`.
+  def int_riscv_zicbom_clean : Intrinsic<[], [llvm_ptr_ty], [IntrHasSideEffects]>;
+  def int_riscv_zicbom_flush : Intrinsic<[], [llvm_ptr_ty], [IntrHasSideEffects]>;
+  def int_riscv_zicbom_inval : Intrinsic<[], [llvm_ptr_ty], [IntrHasSideEffects]>;
+  def int_riscv_wrs_sto      : Intrinsic<[], [], [IntrHasSideEffects]>;
+  def int_riscv_wrs_nto      : Intrinsic<[], [], [IntrHasSideEffects]>;
+  def int_riscv_lr_d         : Intrinsic<[llvm_i64_ty], [llvm_ptr_ty], [IntrHasSideEffects]>;
+  def int_riscv_fence        : Intrinsic<[], [llvm_i32_ty, llvm_i32_ty],
+                                         [IntrHasSideEffects,
+                                          ImmArg<ArgIndex<0>>,
+                                          ImmArg<ArgIndex<1>>]>;
+
   // For unit stride mask load
   // Input: (pointer, vl)
   class RISCVUSMLoad
@@ -2534,3 +2550,4 @@ include "llvm/IR/IntrinsicsRISCVXCV.td"
 include "llvm/IR/IntrinsicsRISCVXAndes.td"
 include "llvm/IR/IntrinsicsRISCVXMIPS.td"
 include "llvm/IR/IntrinsicsRISCVTX.td"
+include "llvm/IR/IntrinsicsRISCVXSpacemiT.td"
