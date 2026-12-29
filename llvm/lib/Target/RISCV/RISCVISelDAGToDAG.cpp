@@ -1270,7 +1270,7 @@ void RISCVDAGToDAGISel::Select(SDNode *Node) {
     default:
       llvm_unreachable("Unexpected size");
     case MVT::bf16:
-      assert(Subtarget->hasStdExtZfbfmin());
+      assert(Subtarget->hasStdExtZfbfmin() || Subtarget->hasVendorXBDLRVV());
       Opc = RISCV::FMV_H_X;
       break;
     case MVT::f16:
@@ -2319,6 +2319,8 @@ void RISCVDAGToDAGISel::Select(SDNode *Node) {
     switch (IntNo) {
       // By default we do not custom select any intrinsic.
     default:
+      if (selectBDLIntrinsic(Node))
+        return;
       break;
     case Intrinsic::riscv_vmsgeu:
     case Intrinsic::riscv_vmsge: {
@@ -2559,6 +2561,8 @@ void RISCVDAGToDAGISel::Select(SDNode *Node) {
     switch (IntNo) {
       // By default we do not custom select any intrinsic.
     default:
+      if (selectBDLIntrinsic(Node))
+        return;
       break;
     case Intrinsic::riscv_vlseg2:
     case Intrinsic::riscv_vlseg3:
@@ -3110,6 +3114,10 @@ void RISCVDAGToDAGISel::Select(SDNode *Node) {
       ReplaceNode(Node, NewNode);
       return;
     }
+    default:
+      if (selectBDLIntrinsic(Node))
+        return;
+      break;
     }
     break;
   }
@@ -5289,6 +5297,655 @@ bool RISCVDAGToDAGISel::doPeepholeNoRegPassThru() {
   return MadeChange;
 }
 
+static unsigned getBDLVectorLMULIdx(MVT VT, const RISCVSubtarget &ST) {
+  if (!VT.isVector())
+    report_fatal_error("BDL Custom-2 vector intrinsic requires a vector type");
+  if (VT.isScalableVector()) {
+    switch (RISCVTargetLowering::getLMUL(VT)) {
+    case RISCVVType::LMUL_F8:
+    case RISCVVType::LMUL_F4:
+    case RISCVVType::LMUL_F2:
+    case RISCVVType::LMUL_1:
+      return 0;
+    case RISCVVType::LMUL_2:
+      return 1;
+    case RISCVVType::LMUL_4:
+      return 2;
+    case RISCVVType::LMUL_8:
+      return 3;
+    case RISCVVType::LMUL_RESERVED:
+      break;
+    }
+    report_fatal_error("Unsupported scalable LMUL for BDL Custom-2 intrinsic");
+  }
+  unsigned Bits = VT.getFixedSizeInBits();
+  unsigned VLen = ST.getRealMinVLen();
+  if (VLen == 0)
+    VLen = 256;
+  if (Bits <= VLen)
+    return 0;
+  if (Bits <= 2 * VLen)
+    return 1;
+  if (Bits <= 4 * VLen)
+    return 2;
+  if (Bits <= 8 * VLen)
+    return 3;
+  report_fatal_error("Vector width exceeds LMUL=8 for BDL Custom-2 intrinsic");
+}
+
+SDValue RISCVDAGToDAGISel::materializeBDLNonZeroGPR(SDValue Val,
+                                                    const SDLoc &DL) {
+  MVT XLenVT = Subtarget->getXLenVT();
+  if (auto *CN = dyn_cast<ConstantSDNode>(Val)) {
+    if (CN->isZero()) {
+      return SDValue(
+          CurDAG->getMachineNode(RISCV::ADDI, DL, XLenVT,
+                                 CurDAG->getRegister(RISCV::X0, XLenVT),
+                                 CurDAG->getTargetConstant(0, DL, XLenVT)),
+          0);
+    }
+  } else if (auto *RN = dyn_cast<RegisterSDNode>(Val)) {
+    if (RN->getReg() == RISCV::X0) {
+      return SDValue(
+          CurDAG->getMachineNode(RISCV::ADDI, DL, XLenVT,
+                                 CurDAG->getRegister(RISCV::X0, XLenVT),
+                                 CurDAG->getTargetConstant(0, DL, XLenVT)),
+          0);
+    }
+  }
+  return Val;
+}
+
+bool RISCVDAGToDAGISel::selectBDLIntrinsic(SDNode *Node) {
+  SDLoc DL(Node);
+  MVT XLenVT = Subtarget->getXLenVT();
+  unsigned Opc = Node->getOpcode();
+
+  if (Opc == ISD::INTRINSIC_W_CHAIN) {
+    unsigned IntNo = Node->getConstantOperandVal(1);
+    if (IntNo == Intrinsic::riscv_bdl_dmac_csrr) {
+      if (!Subtarget->hasVendorXBDLDMA() || !Subtarget->is64Bit())
+        report_fatal_error("bdl.dmac.csrr requires RV64 +xbdldma");
+      uint64_t Id = Node->getConstantOperandVal(2);
+      if (Id > 0x12)
+        report_fatal_error("bdl.dmac.csrr CSR id out of range [0, 0x12]");
+      SDValue Ops[] = {CurDAG->getTargetConstant(Id, DL, XLenVT),
+                       Node->getOperand(0)};
+      ReplaceNode(Node, CurDAG->getMachineNode(RISCV::BDL_DMAC_CSRR, DL,
+                                               Node->getVTList(), Ops));
+      return true;
+    }
+    return false;
+  }
+
+  if (Opc == ISD::INTRINSIC_VOID) {
+    unsigned IntNo = Node->getConstantOperandVal(1);
+    SDValue Chain = Node->getOperand(0);
+
+    switch (IntNo) {
+    default:
+      return false;
+    case Intrinsic::riscv_bdl_dmac_csrw:
+    case Intrinsic::riscv_bdl_dmac_csrc: {
+      if (!Subtarget->hasVendorXBDLDMA() || !Subtarget->is64Bit())
+        report_fatal_error("bdl.dmac.{csrw,csrc} requires RV64 +xbdldma");
+      uint64_t Id = Node->getConstantOperandVal(2);
+      if (Id > 0x12)
+        report_fatal_error("bdl.dmac CSR id out of range [0, 0x12]");
+      SDValue Val = materializeBDLNonZeroGPR(Node->getOperand(3), DL);
+      unsigned MachineOpc = (IntNo == Intrinsic::riscv_bdl_dmac_csrw)
+                                ? RISCV::BDL_DMAC_CSRW
+                                : RISCV::BDL_DMAC_CSRC;
+      SDValue Ops[] = {CurDAG->getTargetConstant(Id, DL, XLenVT), Val, Chain};
+      ReplaceNode(
+          Node, CurDAG->getMachineNode(MachineOpc, DL, Node->getVTList(), Ops));
+      return true;
+    }
+    case Intrinsic::riscv_bdl_dma_event_wait: {
+      if (!Subtarget->hasVendorXBDLDMA() || !Subtarget->is64Bit())
+        report_fatal_error("bdl.dma.event.wait requires RV64 +xbdldma");
+      uint64_t Eid = Node->getConstantOperandVal(2);
+      if (Eid > 63)
+        report_fatal_error("bdl.dma.event.wait eid out of range [0, 63]");
+      SDValue Cnt = materializeBDLNonZeroGPR(Node->getOperand(3), DL);
+      SDValue Ops[] = {CurDAG->getTargetConstant(Eid, DL, XLenVT), Cnt, Chain};
+      ReplaceNode(Node, CurDAG->getMachineNode(RISCV::BDL_DMA_EVENT_WAIT, DL,
+                                               Node->getVTList(), Ops));
+      return true;
+    }
+    case Intrinsic::riscv_bdl_event_ctrl0_write: {
+      if (!Subtarget->hasVendorXBDLEvt() || !Subtarget->is64Bit())
+        report_fatal_error("bdl.event.ctrl0.w requires RV64 +xbdlevt");
+      uint64_t Eid = Node->getConstantOperandVal(2);
+      if (Eid > 63)
+        report_fatal_error("bdl.event.ctrl0.w eid out of range [0, 63]");
+      SDValue Mask = materializeBDLNonZeroGPR(Node->getOperand(3), DL);
+      SDValue Ops[] = {CurDAG->getTargetConstant(Eid, DL, XLenVT), Mask, Chain};
+      ReplaceNode(Node, CurDAG->getMachineNode(RISCV::BDL_EVENT_CTRL0_W, DL,
+                                               Node->getVTList(), Ops));
+      return true;
+    }
+    case Intrinsic::riscv_bdl_dma_launch_bundle: {
+      if (!Subtarget->hasVendorXBDLDMA() || !Subtarget->is64Bit())
+        report_fatal_error("bdl.dma.launch.bundle requires RV64 +xbdldma");
+      uint64_t ClearSticky = Node->getConstantOperandVal(2);
+      uint64_t EvtMode = Node->getConstantOperandVal(3);
+      uint64_t Eid = Node->getConstantOperandVal(4);
+      if (ClearSticky > 1 || EvtMode > 3 || Eid > 63)
+        report_fatal_error("Invalid bdl.dma.launch.bundle immediate arguments");
+      SDValue WaitShl2 = Node->getOperand(5);
+      SDValue W1CMask = Node->getOperand(6);
+      SDValue ExecPack = Node->getOperand(7);
+      if (ClearSticky)
+        W1CMask = materializeBDLNonZeroGPR(W1CMask, DL);
+      if (EvtMode == 2 || EvtMode == 3)
+        WaitShl2 = materializeBDLNonZeroGPR(WaitShl2, DL);
+
+      SDValue EidT = CurDAG->getTargetConstant(Eid, DL, XLenVT);
+      SmallVector<SDValue, 5> Ops;
+      unsigned PseudoOpc = 0;
+      if (EvtMode == 0 && !ClearSticky) {
+        PseudoOpc = RISCV::PseudoBDL_DMA_LAUNCH_RAW;
+        Ops = {ExecPack, Chain};
+      } else if (EvtMode == 0 && ClearSticky) {
+        PseudoOpc = RISCV::PseudoBDL_DMA_LAUNCH_CLR;
+        Ops = {W1CMask, ExecPack, Chain};
+      } else if (EvtMode == 1 && !ClearSticky) {
+        PseudoOpc = RISCV::PseudoBDL_DMA_LAUNCH_ARRIVE;
+        Ops = {EidT, ExecPack, Chain};
+      } else if (EvtMode == 1 && ClearSticky) {
+        PseudoOpc = RISCV::PseudoBDL_DMA_LAUNCH_CLR_ARRIVE;
+        Ops = {EidT, W1CMask, ExecPack, Chain};
+      } else if (EvtMode == 2 && !ClearSticky) {
+        PseudoOpc = RISCV::PseudoBDL_DMA_LAUNCH_WAIT;
+        Ops = {EidT, WaitShl2, ExecPack, Chain};
+      } else if (EvtMode == 2 && ClearSticky) {
+        PseudoOpc = RISCV::PseudoBDL_DMA_LAUNCH_CLR_WAIT;
+        Ops = {EidT, WaitShl2, W1CMask, ExecPack, Chain};
+      } else if (EvtMode == 3 && !ClearSticky) {
+        PseudoOpc = RISCV::PseudoBDL_DMA_LAUNCH_WAIT_CLEAR;
+        Ops = {EidT, WaitShl2, ExecPack, Chain};
+      } else {
+        PseudoOpc = RISCV::PseudoBDL_DMA_LAUNCH_CLR_WAIT_CLEAR;
+        Ops = {EidT, WaitShl2, W1CMask, ExecPack, Chain};
+      }
+      ReplaceNode(
+          Node, CurDAG->getMachineNode(PseudoOpc, DL, Node->getVTList(), Ops));
+      return true;
+    }
+    case Intrinsic::riscv_bdl_fence_i: {
+      if (!Subtarget->hasVendorXBDLRVV() || !Subtarget->is64Bit())
+        report_fatal_error("bdl.fence.i requires RV64 +xbdlrvv");
+      ReplaceNode(Node, CurDAG->getMachineNode(RISCV::FENCE_I, DL,
+                                               Node->getVTList(), {Chain}));
+      return true;
+    }
+    case Intrinsic::riscv_bdl_ebreak32: {
+      if (!Subtarget->hasVendorXBDLRVV() || !Subtarget->is64Bit())
+        report_fatal_error("bdl.ebreak32 requires RV64 +xbdlrvv");
+      ReplaceNode(Node, CurDAG->getMachineNode(RISCV::EBREAK, DL,
+                                               Node->getVTList(), {Chain}));
+      return true;
+    }
+    case Intrinsic::riscv_bdl_ztt_mls_st:
+    case Intrinsic::riscv_bdl_ztt_mlfactor_mx:
+    case Intrinsic::riscv_bdl_ztt_mlfactor_nv:
+    case Intrinsic::riscv_bdl_ztt_mlsparse:
+    case Intrinsic::riscv_bdl_ztt_mss_st:
+    case Intrinsic::riscv_bdl_ztt_mss_tst: {
+      if (!Subtarget->hasVendorXBDLZtt() || !Subtarget->is64Bit())
+        report_fatal_error("bdl.ztt memory intrinsic requires RV64 +xbdlztt");
+      uint64_t Mr5 = Node->getConstantOperandVal(2);
+      unsigned MachineOpc = 0;
+      bool ValidMr5 = false;
+      switch (IntNo) {
+      case Intrinsic::riscv_bdl_ztt_mls_st:
+        MachineOpc = RISCV::BDL_ZTT_MLS_ST;
+        ValidMr5 = (Mr5 <= 23);
+        break;
+      case Intrinsic::riscv_bdl_ztt_mss_st:
+        MachineOpc = RISCV::BDL_ZTT_MSS_ST;
+        ValidMr5 = (Mr5 <= 23);
+        break;
+      case Intrinsic::riscv_bdl_ztt_mss_tst:
+        MachineOpc = RISCV::BDL_ZTT_MSS_TST;
+        ValidMr5 = (Mr5 >= 8 && Mr5 <= 15);
+        break;
+      case Intrinsic::riscv_bdl_ztt_mlfactor_mx:
+        MachineOpc = RISCV::BDL_ZTT_MLFACTOR_MX;
+        ValidMr5 = (Mr5 <= 7) || (Mr5 >= 16 && Mr5 <= 23);
+        break;
+      case Intrinsic::riscv_bdl_ztt_mlfactor_nv:
+        MachineOpc = RISCV::BDL_ZTT_MLFACTOR_NV;
+        ValidMr5 = (Mr5 <= 7) || (Mr5 >= 16 && Mr5 <= 23);
+        break;
+      case Intrinsic::riscv_bdl_ztt_mlsparse:
+        MachineOpc = RISCV::BDL_ZTT_MLSPARSE;
+        ValidMr5 = (Mr5 >= 16 && Mr5 <= 23);
+        break;
+      default:
+        llvm_unreachable("Unexpected Ztt memory intrinsic");
+      }
+      if (!ValidMr5)
+        report_fatal_error(
+            "Invalid mr5 register slot for BDL Ztt memory intrinsic");
+      SDValue Ops[] = {CurDAG->getTargetConstant(Mr5, DL, XLenVT),
+                       Node->getOperand(3), Node->getOperand(4), Chain};
+      MachineSDNode *MemNode =
+          CurDAG->getMachineNode(MachineOpc, DL, Node->getVTList(), Ops);
+      if (auto *MemOp = dyn_cast<MemSDNode>(Node))
+        CurDAG->setNodeMemRefs(MemNode, {MemOp->getMemOperand()});
+      ReplaceNode(Node, MemNode);
+      return true;
+    }
+    }
+  }
+
+  if (Opc != ISD::INTRINSIC_WO_CHAIN)
+    return false;
+
+  unsigned IntNo = Node->getConstantOperandVal(0);
+  switch (IntNo) {
+  default:
+    return false;
+
+  case Intrinsic::riscv_bdl_vsfu:
+  case Intrinsic::riscv_bdl_vsfu_mask: {
+    if (!Subtarget->hasVendorXBDLRVV() || !Subtarget->is64Bit())
+      report_fatal_error("bdl.vsfu requires RV64 +xbdlrvv");
+    bool IsMasked = (IntNo == Intrinsic::riscv_bdl_vsfu_mask);
+    uint64_t Fn = Node->getConstantOperandVal(1);
+    if (Fn > 7)
+      report_fatal_error("bdl.vsfu function index out of range [0, 7]");
+    MVT ResVT = Node->getSimpleValueType(0);
+    if (ResVT.getVectorElementType() != MVT::f32)
+      report_fatal_error("bdl.vsfu requires f32 vector elements (SEW=32)");
+    unsigned LIdx = getBDLVectorLMULIdx(ResVT, *Subtarget);
+
+    static constexpr unsigned SfuOpc[8][4][2] = {
+        {{RISCV::PseudoBDL_VSFU_EXP2_M1, RISCV::PseudoBDL_VSFU_EXP2_M1_MASK},
+         {RISCV::PseudoBDL_VSFU_EXP2_M2, RISCV::PseudoBDL_VSFU_EXP2_M2_MASK},
+         {RISCV::PseudoBDL_VSFU_EXP2_M4, RISCV::PseudoBDL_VSFU_EXP2_M4_MASK},
+         {RISCV::PseudoBDL_VSFU_EXP2_M8, RISCV::PseudoBDL_VSFU_EXP2_M8_MASK}},
+        {{RISCV::PseudoBDL_VSFU_LOG2_M1, RISCV::PseudoBDL_VSFU_LOG2_M1_MASK},
+         {RISCV::PseudoBDL_VSFU_LOG2_M2, RISCV::PseudoBDL_VSFU_LOG2_M2_MASK},
+         {RISCV::PseudoBDL_VSFU_LOG2_M4, RISCV::PseudoBDL_VSFU_LOG2_M4_MASK},
+         {RISCV::PseudoBDL_VSFU_LOG2_M8, RISCV::PseudoBDL_VSFU_LOG2_M8_MASK}},
+        {{RISCV::PseudoBDL_VSFU_RCP_M1, RISCV::PseudoBDL_VSFU_RCP_M1_MASK},
+         {RISCV::PseudoBDL_VSFU_RCP_M2, RISCV::PseudoBDL_VSFU_RCP_M2_MASK},
+         {RISCV::PseudoBDL_VSFU_RCP_M4, RISCV::PseudoBDL_VSFU_RCP_M4_MASK},
+         {RISCV::PseudoBDL_VSFU_RCP_M8, RISCV::PseudoBDL_VSFU_RCP_M8_MASK}},
+        {{RISCV::PseudoBDL_VSFU_SIGMOID_M1,
+          RISCV::PseudoBDL_VSFU_SIGMOID_M1_MASK},
+         {RISCV::PseudoBDL_VSFU_SIGMOID_M2,
+          RISCV::PseudoBDL_VSFU_SIGMOID_M2_MASK},
+         {RISCV::PseudoBDL_VSFU_SIGMOID_M4,
+          RISCV::PseudoBDL_VSFU_SIGMOID_M4_MASK},
+         {RISCV::PseudoBDL_VSFU_SIGMOID_M8,
+          RISCV::PseudoBDL_VSFU_SIGMOID_M8_MASK}},
+        {{RISCV::PseudoBDL_VSFU_RSQRT_M1, RISCV::PseudoBDL_VSFU_RSQRT_M1_MASK},
+         {RISCV::PseudoBDL_VSFU_RSQRT_M2, RISCV::PseudoBDL_VSFU_RSQRT_M2_MASK},
+         {RISCV::PseudoBDL_VSFU_RSQRT_M4, RISCV::PseudoBDL_VSFU_RSQRT_M4_MASK},
+         {RISCV::PseudoBDL_VSFU_RSQRT_M8, RISCV::PseudoBDL_VSFU_RSQRT_M8_MASK}},
+        {{RISCV::PseudoBDL_VSFU_SIN_M1, RISCV::PseudoBDL_VSFU_SIN_M1_MASK},
+         {RISCV::PseudoBDL_VSFU_SIN_M2, RISCV::PseudoBDL_VSFU_SIN_M2_MASK},
+         {RISCV::PseudoBDL_VSFU_SIN_M4, RISCV::PseudoBDL_VSFU_SIN_M4_MASK},
+         {RISCV::PseudoBDL_VSFU_SIN_M8, RISCV::PseudoBDL_VSFU_SIN_M8_MASK}},
+        {{RISCV::PseudoBDL_VSFU_COS_M1, RISCV::PseudoBDL_VSFU_COS_M1_MASK},
+         {RISCV::PseudoBDL_VSFU_COS_M2, RISCV::PseudoBDL_VSFU_COS_M2_MASK},
+         {RISCV::PseudoBDL_VSFU_COS_M4, RISCV::PseudoBDL_VSFU_COS_M4_MASK},
+         {RISCV::PseudoBDL_VSFU_COS_M8, RISCV::PseudoBDL_VSFU_COS_M8_MASK}},
+        {{RISCV::PseudoBDL_VSFU_TANH_M1, RISCV::PseudoBDL_VSFU_TANH_M1_MASK},
+         {RISCV::PseudoBDL_VSFU_TANH_M2, RISCV::PseudoBDL_VSFU_TANH_M2_MASK},
+         {RISCV::PseudoBDL_VSFU_TANH_M4, RISCV::PseudoBDL_VSFU_TANH_M4_MASK},
+         {RISCV::PseudoBDL_VSFU_TANH_M8, RISCV::PseudoBDL_VSFU_TANH_M8_MASK}},
+    };
+
+    SDValue Passthru =
+        IsMasked ? Node->getOperand(2)
+                 : SDValue(CurDAG->getMachineNode(TargetOpcode::IMPLICIT_DEF,
+                                                  DL, ResVT),
+                           0);
+    SDValue Src = Node->getOperand(IsMasked ? 3 : 2);
+    SDValue VL;
+    selectVLOp(Node->getOperand(IsMasked ? 5 : 3), VL);
+    SDValue SEW = CurDAG->getTargetConstant(5, DL, XLenVT);
+    SDValue Policy = CurDAG->getTargetConstant(
+        IsMasked ? RISCVVType::TAIL_AGNOSTIC
+                 : (RISCVVType::TAIL_AGNOSTIC | RISCVVType::MASK_AGNOSTIC),
+        DL, XLenVT);
+
+    SmallVector<SDValue, 6> Ops = {Passthru, Src};
+    if (IsMasked)
+      Ops.push_back(Node->getOperand(4));
+    Ops.append({VL, SEW, Policy});
+
+    ReplaceNode(Node, CurDAG->getMachineNode(SfuOpc[Fn][LIdx][IsMasked ? 1 : 0],
+                                             DL, ResVT, Ops));
+    return true;
+  }
+
+  case Intrinsic::riscv_bdl_vcvt_fp8:
+  case Intrinsic::riscv_bdl_vcvt_fp8_mask: {
+    if (!Subtarget->hasVendorXBDLRVV() || !Subtarget->is64Bit())
+      report_fatal_error("bdl.vcvt.fp8 requires RV64 +xbdlrvv");
+    bool IsMasked = (IntNo == Intrinsic::riscv_bdl_vcvt_fp8_mask);
+    uint64_t Fmt = Node->getConstantOperandVal(1);
+    if (Fmt > 1)
+      report_fatal_error("bdl.vcvt.fp8 format out of range [0, 1]");
+    MVT ResVT = Node->getSimpleValueType(0);
+    SDValue Src = Node->getOperand(IsMasked ? 3 : 2);
+    MVT SrcVT = Src.getSimpleValueType();
+    MVT SrcElt = SrcVT.getVectorElementType();
+    if (SrcElt != MVT::f16 && SrcElt != MVT::bf16)
+      report_fatal_error("bdl.vcvt.fp8 requires f16 or bf16 source elements");
+    unsigned IsAlt = (SrcElt == MVT::bf16) ? 1 : 0;
+    unsigned LIdx = getBDLVectorLMULIdx(SrcVT, *Subtarget);
+
+    static constexpr unsigned CvtFp8Opc[2][2][4][2] = {
+        {{{RISCV::PseudoBDL_VCVT_FP8E4M3_M1,
+           RISCV::PseudoBDL_VCVT_FP8E4M3_M1_MASK},
+          {RISCV::PseudoBDL_VCVT_FP8E4M3_M2,
+           RISCV::PseudoBDL_VCVT_FP8E4M3_M2_MASK},
+          {RISCV::PseudoBDL_VCVT_FP8E4M3_M4,
+           RISCV::PseudoBDL_VCVT_FP8E4M3_M4_MASK},
+          {RISCV::PseudoBDL_VCVT_FP8E4M3_M8,
+           RISCV::PseudoBDL_VCVT_FP8E4M3_M8_MASK}},
+         {{RISCV::PseudoBDL_VCVT_FP8E4M3_ALT_M1,
+           RISCV::PseudoBDL_VCVT_FP8E4M3_ALT_M1_MASK},
+          {RISCV::PseudoBDL_VCVT_FP8E4M3_ALT_M2,
+           RISCV::PseudoBDL_VCVT_FP8E4M3_ALT_M2_MASK},
+          {RISCV::PseudoBDL_VCVT_FP8E4M3_ALT_M4,
+           RISCV::PseudoBDL_VCVT_FP8E4M3_ALT_M4_MASK},
+          {RISCV::PseudoBDL_VCVT_FP8E4M3_ALT_M8,
+           RISCV::PseudoBDL_VCVT_FP8E4M3_ALT_M8_MASK}}},
+        {{{RISCV::PseudoBDL_VCVT_FP8E5M2_M1,
+           RISCV::PseudoBDL_VCVT_FP8E5M2_M1_MASK},
+          {RISCV::PseudoBDL_VCVT_FP8E5M2_M2,
+           RISCV::PseudoBDL_VCVT_FP8E5M2_M2_MASK},
+          {RISCV::PseudoBDL_VCVT_FP8E5M2_M4,
+           RISCV::PseudoBDL_VCVT_FP8E5M2_M4_MASK},
+          {RISCV::PseudoBDL_VCVT_FP8E5M2_M8,
+           RISCV::PseudoBDL_VCVT_FP8E5M2_M8_MASK}},
+         {{RISCV::PseudoBDL_VCVT_FP8E5M2_ALT_M1,
+           RISCV::PseudoBDL_VCVT_FP8E5M2_ALT_M1_MASK},
+          {RISCV::PseudoBDL_VCVT_FP8E5M2_ALT_M2,
+           RISCV::PseudoBDL_VCVT_FP8E5M2_ALT_M2_MASK},
+          {RISCV::PseudoBDL_VCVT_FP8E5M2_ALT_M4,
+           RISCV::PseudoBDL_VCVT_FP8E5M2_ALT_M4_MASK},
+          {RISCV::PseudoBDL_VCVT_FP8E5M2_ALT_M8,
+           RISCV::PseudoBDL_VCVT_FP8E5M2_ALT_M8_MASK}}},
+    };
+
+    SDValue Passthru =
+        IsMasked ? Node->getOperand(2)
+                 : SDValue(CurDAG->getMachineNode(TargetOpcode::IMPLICIT_DEF,
+                                                  DL, ResVT),
+                           0);
+    SDValue VL;
+    selectVLOp(Node->getOperand(IsMasked ? 5 : 3), VL);
+    SDValue SEW = CurDAG->getTargetConstant(4, DL, XLenVT);
+    SDValue Policy = CurDAG->getTargetConstant(
+        IsMasked ? RISCVVType::TAIL_AGNOSTIC
+                 : (RISCVVType::TAIL_AGNOSTIC | RISCVVType::MASK_AGNOSTIC),
+        DL, XLenVT);
+
+    SmallVector<SDValue, 6> Ops = {Passthru, Src};
+    if (IsMasked)
+      Ops.push_back(Node->getOperand(4));
+    Ops.append({VL, SEW, Policy});
+
+    ReplaceNode(
+        Node,
+        CurDAG->getMachineNode(CvtFp8Opc[Fmt][IsAlt][LIdx][IsMasked ? 1 : 0],
+                               DL, ResVT, Ops));
+    return true;
+  }
+
+  case Intrinsic::riscv_bdl_vcvtm_scale:
+  case Intrinsic::riscv_bdl_vcvtm_scale_mask: {
+    if (!Subtarget->hasVendorXBDLRVV() || !Subtarget->is64Bit())
+      report_fatal_error("bdl.vcvtm.scale requires RV64 +xbdlrvv");
+    bool IsMasked = (IntNo == Intrinsic::riscv_bdl_vcvtm_scale_mask);
+    uint64_t Fmt = Node->getConstantOperandVal(1);
+    if (Fmt > 2)
+      report_fatal_error("bdl.vcvtm.scale mx_fmt out of range [0, 2]");
+    MVT ResVT = Node->getSimpleValueType(0);
+    SDValue Src = Node->getOperand(IsMasked ? 3 : 2);
+    MVT SrcVT = Src.getSimpleValueType();
+    MVT SrcElt = SrcVT.getVectorElementType();
+    if (SrcElt != MVT::f16 && SrcElt != MVT::bf16)
+      report_fatal_error("bdl.vcvtm.scale requires f16 or bf16 source");
+    if (getBDLVectorLMULIdx(SrcVT, *Subtarget) != 0)
+      report_fatal_error("bdl.vcvtm.scale requires LMUL=1 source vector");
+
+    // Fail-closed: strictly require compile-time proven 1 <= vl <= 8.
+    SDValue VLArg = Node->getOperand(IsMasked ? 5 : 3);
+    auto *ConstVL = dyn_cast<ConstantSDNode>(VLArg);
+    if (!ConstVL || ConstVL->getZExtValue() < 1 || ConstVL->getZExtValue() > 8)
+      report_fatal_error(
+          "bdl.vcvtm.scale requires compile-time proven 1 <= vl <= 8");
+
+    unsigned IsAlt = (SrcElt == MVT::bf16) ? 1 : 0;
+    static constexpr unsigned CvtScaleOpc[3][2][2] = {
+        {{RISCV::PseudoBDL_VCVTM_SCALE_FP4_M1,
+          RISCV::PseudoBDL_VCVTM_SCALE_FP4_M1_MASK},
+         {RISCV::PseudoBDL_VCVTM_SCALE_FP4_ALT_M1,
+          RISCV::PseudoBDL_VCVTM_SCALE_FP4_ALT_M1_MASK}},
+        {{RISCV::PseudoBDL_VCVTM_SCALE_E4M3_M1,
+          RISCV::PseudoBDL_VCVTM_SCALE_E4M3_M1_MASK},
+         {RISCV::PseudoBDL_VCVTM_SCALE_E4M3_ALT_M1,
+          RISCV::PseudoBDL_VCVTM_SCALE_E4M3_ALT_M1_MASK}},
+        {{RISCV::PseudoBDL_VCVTM_SCALE_E5M2_M1,
+          RISCV::PseudoBDL_VCVTM_SCALE_E5M2_M1_MASK},
+         {RISCV::PseudoBDL_VCVTM_SCALE_E5M2_ALT_M1,
+          RISCV::PseudoBDL_VCVTM_SCALE_E5M2_ALT_M1_MASK}},
+    };
+
+    SDValue Passthru =
+        IsMasked ? Node->getOperand(2)
+                 : SDValue(CurDAG->getMachineNode(TargetOpcode::IMPLICIT_DEF,
+                                                  DL, ResVT),
+                           0);
+    SDValue VL;
+    selectVLOp(VLArg, VL);
+    SDValue SEW = CurDAG->getTargetConstant(4, DL, XLenVT);
+    SDValue Policy = CurDAG->getTargetConstant(
+        IsMasked ? RISCVVType::TAIL_AGNOSTIC
+                 : (RISCVVType::TAIL_AGNOSTIC | RISCVVType::MASK_AGNOSTIC),
+        DL, XLenVT);
+
+    SmallVector<SDValue, 6> Ops = {Passthru, Src};
+    if (IsMasked)
+      Ops.push_back(Node->getOperand(4));
+    Ops.append({VL, SEW, Policy});
+
+    ReplaceNode(
+        Node,
+        CurDAG->getMachineNode(CvtScaleOpc[Fmt][IsAlt][IsMasked ? 1 : 0], DL,
+                               ResVT, Ops));
+    return true;
+  }
+
+  case Intrinsic::riscv_bdl_vcvtm_quant:
+  case Intrinsic::riscv_bdl_vcvtm_quant_mask: {
+    if (!Subtarget->hasVendorXBDLRVV() || !Subtarget->is64Bit())
+      report_fatal_error("bdl.vcvtm.quant requires RV64 +xbdlrvv");
+    bool IsMasked = (IntNo == Intrinsic::riscv_bdl_vcvtm_quant_mask);
+    uint64_t Fmt = Node->getConstantOperandVal(1);
+    if (Fmt > 2)
+      report_fatal_error("bdl.vcvtm.quant format out of range [0, 2]");
+    MVT ResVT = Node->getSimpleValueType(0);
+    SDValue Src = Node->getOperand(IsMasked ? 3 : 2);
+    SDValue Scale = Node->getOperand(IsMasked ? 4 : 3);
+    MVT SrcVT = Src.getSimpleValueType();
+    MVT SrcElt = SrcVT.getVectorElementType();
+    if (SrcElt != MVT::f16 && SrcElt != MVT::bf16)
+      report_fatal_error("bdl.vcvtm.quant requires f16 or bf16 source");
+    unsigned IsAlt = (SrcElt == MVT::bf16) ? 1 : 0;
+    unsigned LIdx = getBDLVectorLMULIdx(SrcVT, *Subtarget);
+
+    static constexpr unsigned CvtQuantOpc[3][2][4][2] = {
+        {{{RISCV::PseudoBDL_VCVTM_QUANT_FP4_M1,
+           RISCV::PseudoBDL_VCVTM_QUANT_FP4_M1_MASK},
+          {RISCV::PseudoBDL_VCVTM_QUANT_FP4_M2,
+           RISCV::PseudoBDL_VCVTM_QUANT_FP4_M2_MASK},
+          {RISCV::PseudoBDL_VCVTM_QUANT_FP4_M4,
+           RISCV::PseudoBDL_VCVTM_QUANT_FP4_M4_MASK},
+          {RISCV::PseudoBDL_VCVTM_QUANT_FP4_M8,
+           RISCV::PseudoBDL_VCVTM_QUANT_FP4_M8_MASK}},
+         {{RISCV::PseudoBDL_VCVTM_QUANT_FP4_ALT_M1,
+           RISCV::PseudoBDL_VCVTM_QUANT_FP4_ALT_M1_MASK},
+          {RISCV::PseudoBDL_VCVTM_QUANT_FP4_ALT_M2,
+           RISCV::PseudoBDL_VCVTM_QUANT_FP4_ALT_M2_MASK},
+          {RISCV::PseudoBDL_VCVTM_QUANT_FP4_ALT_M4,
+           RISCV::PseudoBDL_VCVTM_QUANT_FP4_ALT_M4_MASK},
+          {RISCV::PseudoBDL_VCVTM_QUANT_FP4_ALT_M8,
+           RISCV::PseudoBDL_VCVTM_QUANT_FP4_ALT_M8_MASK}}},
+        {{{RISCV::PseudoBDL_VCVTM_QUANT_E4M3_M1,
+           RISCV::PseudoBDL_VCVTM_QUANT_E4M3_M1_MASK},
+          {RISCV::PseudoBDL_VCVTM_QUANT_E4M3_M2,
+           RISCV::PseudoBDL_VCVTM_QUANT_E4M3_M2_MASK},
+          {RISCV::PseudoBDL_VCVTM_QUANT_E4M3_M4,
+           RISCV::PseudoBDL_VCVTM_QUANT_E4M3_M4_MASK},
+          {RISCV::PseudoBDL_VCVTM_QUANT_E4M3_M8,
+           RISCV::PseudoBDL_VCVTM_QUANT_E4M3_M8_MASK}},
+         {{RISCV::PseudoBDL_VCVTM_QUANT_E4M3_ALT_M1,
+           RISCV::PseudoBDL_VCVTM_QUANT_E4M3_ALT_M1_MASK},
+          {RISCV::PseudoBDL_VCVTM_QUANT_E4M3_ALT_M2,
+           RISCV::PseudoBDL_VCVTM_QUANT_E4M3_ALT_M2_MASK},
+          {RISCV::PseudoBDL_VCVTM_QUANT_E4M3_ALT_M4,
+           RISCV::PseudoBDL_VCVTM_QUANT_E4M3_ALT_M4_MASK},
+          {RISCV::PseudoBDL_VCVTM_QUANT_E4M3_ALT_M8,
+           RISCV::PseudoBDL_VCVTM_QUANT_E4M3_ALT_M8_MASK}}},
+        {{{RISCV::PseudoBDL_VCVTM_QUANT_E5M2_M1,
+           RISCV::PseudoBDL_VCVTM_QUANT_E5M2_M1_MASK},
+          {RISCV::PseudoBDL_VCVTM_QUANT_E5M2_M2,
+           RISCV::PseudoBDL_VCVTM_QUANT_E5M2_M2_MASK},
+          {RISCV::PseudoBDL_VCVTM_QUANT_E5M2_M4,
+           RISCV::PseudoBDL_VCVTM_QUANT_E5M2_M4_MASK},
+          {RISCV::PseudoBDL_VCVTM_QUANT_E5M2_M8,
+           RISCV::PseudoBDL_VCVTM_QUANT_E5M2_M8_MASK}},
+         {{RISCV::PseudoBDL_VCVTM_QUANT_E5M2_ALT_M1,
+           RISCV::PseudoBDL_VCVTM_QUANT_E5M2_ALT_M1_MASK},
+          {RISCV::PseudoBDL_VCVTM_QUANT_E5M2_ALT_M2,
+           RISCV::PseudoBDL_VCVTM_QUANT_E5M2_ALT_M2_MASK},
+          {RISCV::PseudoBDL_VCVTM_QUANT_E5M2_ALT_M4,
+           RISCV::PseudoBDL_VCVTM_QUANT_E5M2_ALT_M4_MASK},
+          {RISCV::PseudoBDL_VCVTM_QUANT_E5M2_ALT_M8,
+           RISCV::PseudoBDL_VCVTM_QUANT_E5M2_ALT_M8_MASK}}},
+    };
+
+    SDValue Passthru =
+        IsMasked ? Node->getOperand(2)
+                 : SDValue(CurDAG->getMachineNode(TargetOpcode::IMPLICIT_DEF,
+                                                  DL, ResVT),
+                           0);
+    SDValue VL;
+    selectVLOp(Node->getOperand(IsMasked ? 6 : 4), VL);
+    SDValue SEW = CurDAG->getTargetConstant(4, DL, XLenVT);
+    SDValue Policy = CurDAG->getTargetConstant(
+        IsMasked ? RISCVVType::TAIL_AGNOSTIC
+                 : (RISCVVType::TAIL_AGNOSTIC | RISCVVType::MASK_AGNOSTIC),
+        DL, XLenVT);
+
+    SmallVector<SDValue, 7> Ops = {Passthru, Src, Scale};
+    if (IsMasked)
+      Ops.push_back(Node->getOperand(5));
+    Ops.append({VL, SEW, Policy});
+
+    ReplaceNode(
+        Node,
+        CurDAG->getMachineNode(CvtQuantOpc[Fmt][IsAlt][LIdx][IsMasked ? 1 : 0],
+                               DL, ResVT, Ops));
+    return true;
+  }
+
+  case Intrinsic::riscv_bdl_vcvtn_fp4:
+  case Intrinsic::riscv_bdl_vcvtn_fp4_mask: {
+    if (!Subtarget->hasVendorXBDLRVV() || !Subtarget->is64Bit())
+      report_fatal_error("bdl.vcvtn.fp4 requires RV64 +xbdlrvv");
+    bool IsMasked = (IntNo == Intrinsic::riscv_bdl_vcvtn_fp4_mask);
+    MVT ResVT = Node->getSimpleValueType(0);
+    SDValue Src = Node->getOperand(IsMasked ? 2 : 1);
+    SDValue Scale = Node->getOperand(IsMasked ? 3 : 2);
+    MVT SrcVT = Src.getSimpleValueType();
+    MVT SrcElt = SrcVT.getVectorElementType();
+    if (SrcElt != MVT::f16 && SrcElt != MVT::bf16)
+      report_fatal_error("bdl.vcvtn.fp4 requires f16 or bf16 source");
+    unsigned IsAlt = (SrcElt == MVT::bf16) ? 1 : 0;
+    unsigned LIdx = getBDLVectorLMULIdx(SrcVT, *Subtarget);
+
+    static constexpr unsigned CvtNFp4Opc[2][4][2] = {
+        {{RISCV::PseudoBDL_VCVTN_FP4_M1, RISCV::PseudoBDL_VCVTN_FP4_M1_MASK},
+         {RISCV::PseudoBDL_VCVTN_FP4_M2, RISCV::PseudoBDL_VCVTN_FP4_M2_MASK},
+         {RISCV::PseudoBDL_VCVTN_FP4_M4, RISCV::PseudoBDL_VCVTN_FP4_M4_MASK},
+         {RISCV::PseudoBDL_VCVTN_FP4_M8, RISCV::PseudoBDL_VCVTN_FP4_M8_MASK}},
+        {{RISCV::PseudoBDL_VCVTN_FP4_ALT_M1,
+          RISCV::PseudoBDL_VCVTN_FP4_ALT_M1_MASK},
+         {RISCV::PseudoBDL_VCVTN_FP4_ALT_M2,
+          RISCV::PseudoBDL_VCVTN_FP4_ALT_M2_MASK},
+         {RISCV::PseudoBDL_VCVTN_FP4_ALT_M4,
+          RISCV::PseudoBDL_VCVTN_FP4_ALT_M4_MASK},
+         {RISCV::PseudoBDL_VCVTN_FP4_ALT_M8,
+          RISCV::PseudoBDL_VCVTN_FP4_ALT_M8_MASK}},
+    };
+
+    SDValue Passthru =
+        IsMasked ? Node->getOperand(1)
+                 : SDValue(CurDAG->getMachineNode(TargetOpcode::IMPLICIT_DEF,
+                                                  DL, ResVT),
+                           0);
+    SDValue VL;
+    selectVLOp(Node->getOperand(IsMasked ? 5 : 3), VL);
+    SDValue SEW = CurDAG->getTargetConstant(4, DL, XLenVT);
+    SDValue Policy = CurDAG->getTargetConstant(
+        IsMasked ? RISCVVType::TAIL_AGNOSTIC
+                 : (RISCVVType::TAIL_AGNOSTIC | RISCVVType::MASK_AGNOSTIC),
+        DL, XLenVT);
+
+    SmallVector<SDValue, 7> Ops = {Passthru, Src, Scale};
+    if (IsMasked)
+      Ops.push_back(Node->getOperand(4));
+    Ops.append({VL, SEW, Policy});
+
+    ReplaceNode(
+        Node, CurDAG->getMachineNode(CvtNFp4Opc[IsAlt][LIdx][IsMasked ? 1 : 0],
+                                     DL, ResVT, Ops));
+    return true;
+  }
+
+  case Intrinsic::riscv_bdl_vtredmv: {
+    if (!Subtarget->hasVendorXBDLRVV() || !Subtarget->is64Bit())
+      report_fatal_error("bdl.vtredmv requires RV64 +xbdlrvv");
+    MVT DstVT = Node->getSimpleValueType(0);
+    SDValue Src = Node->getOperand(1);
+    MVT SrcVT = Src.getSimpleValueType();
+    if (getBDLVectorLMULIdx(SrcVT, *Subtarget) != 0)
+      report_fatal_error("bdl.vtredmv requires LMUL=1 source vector");
+    unsigned DstLIdx = getBDLVectorLMULIdx(DstVT, *Subtarget);
+    unsigned EltBits = DstVT.getScalarSizeInBits();
+    if (EltBits != 8 && EltBits != 16 && EltBits != 32)
+      report_fatal_error("bdl.vtredmv requires SEW in {8, 16, 32}");
+    unsigned Log2SEW = Log2_32(EltBits);
+
+    static constexpr unsigned TredmvOpc[4] = {
+        RISCV::PseudoBDL_VTREDMV_M1, RISCV::PseudoBDL_VTREDMV_M2,
+        RISCV::PseudoBDL_VTREDMV_M4, RISCV::PseudoBDL_VTREDMV_M8};
+
+    SDValue Passthru = SDValue(
+        CurDAG->getMachineNode(TargetOpcode::IMPLICIT_DEF, DL, DstVT), 0);
+    SDValue VL;
+    selectVLOp(Node->getOperand(2), VL);
+    SDValue SEW = CurDAG->getTargetConstant(Log2SEW, DL, XLenVT);
+    SDValue Policy = CurDAG->getTargetConstant(
+        RISCVVType::TAIL_AGNOSTIC | RISCVVType::MASK_AGNOSTIC, DL, XLenVT);
+    SDValue Ops[] = {Passthru, Src, VL, SEW, Policy};
+    ReplaceNode(Node, CurDAG->getMachineNode(TredmvOpc[DstLIdx], DL, DstVT, Ops));
+    return true;
+  }
+  }
+}
 
 // This pass converts a legalized DAG into a RISCV-specific DAG, ready
 // for instruction scheduling.

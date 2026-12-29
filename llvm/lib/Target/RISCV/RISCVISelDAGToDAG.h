@@ -200,6 +200,8 @@ public:
   void selectXSfmmVSET(SDNode *Node);
 
   void selectSF_VC_X_SE(SDNode *Node);
+  SDValue materializeBDLNonZeroGPR(SDValue Val, const SDLoc &DL);
+  bool selectBDLIntrinsic(SDNode *Node);
 
   // Return the RISC-V condition code that matches the given DAG integer
   // condition code. The CondCode must be one of those supported by the RISC-V

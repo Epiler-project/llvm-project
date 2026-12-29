@@ -118,6 +118,7 @@ extern "C" LLVM_ABI LLVM_EXTERNAL_VISIBILITY void LLVMInitializeRISCVTarget() {
   initializeRISCVInsertVSETVLILegacyPass(*PR);
   initializeRISCVInsertReadWriteCSRLegacyPass(*PR);
   initializeRISCVInsertWriteVXRMLegacyPass(*PR);
+  initializeRISCVInsertWriteVFPCFGLegacyPass(*PR);
   initializeRISCVLandingPadSetupLegacyPass(*PR);
   initializeRISCVDAGToDAGISelLegacyPass(*PR);
   initializeRISCVMoveMergeLegacyPass(*PR);
@@ -647,6 +648,7 @@ void RISCVPassConfig::addPreRegAlloc() {
 
   addPass(createRISCVInsertReadWriteCSRLegacyPass());
   addPass(createRISCVInsertWriteVXRMLegacyPass());
+  addPass(createRISCVInsertWriteVFPCFGLegacyPass());
   addPass(createRISCVLandingPadSetupLegacyPass());
   addPass(createRISCVVMV0EliminationLegacyPass());
 }

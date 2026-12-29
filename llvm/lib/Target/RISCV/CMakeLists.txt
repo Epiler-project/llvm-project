@@ -54,6 +54,7 @@ add_llvm_target(RISCVCodeGen
   RISCVIndirectBranchTracking.cpp
   RISCVInsertReadWriteCSR.cpp
   RISCVInsertVSETVLI.cpp
+  RISCVInsertWriteVFPCFG.cpp
   RISCVInsertWriteVXRM.cpp
   RISCVInstrInfo.cpp
   RISCVInterleavedAccess.cpp

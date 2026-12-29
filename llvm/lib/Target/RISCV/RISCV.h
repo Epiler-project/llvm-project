@@ -248,6 +248,16 @@ public:
 FunctionPass *createRISCVInsertWriteVXRMLegacyPass();
 void initializeRISCVInsertWriteVXRMLegacyPass(PassRegistry &);
 
+class RISCVInsertWriteVFPCFGPass
+    : public RequiredPassInfoMixin<RISCVInsertWriteVFPCFGPass> {
+public:
+  PreservedAnalyses run(MachineFunction &MF,
+                        MachineFunctionAnalysisManager &MFAM);
+};
+
+FunctionPass *createRISCVInsertWriteVFPCFGLegacyPass();
+void initializeRISCVInsertWriteVFPCFGLegacyPass(PassRegistry &);
+
 class RISCVRedundantCopyEliminationPass
     : public OptionalPassInfoMixin<RISCVRedundantCopyEliminationPass> {
 public:

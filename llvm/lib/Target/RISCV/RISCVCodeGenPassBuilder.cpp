@@ -221,6 +221,7 @@ void RISCVCodeGenPassBuilder::addPreRegAlloc(PassManagerWrapper &PMW) {
 
   addMachineFunctionPass(RISCVInsertReadWriteCSRPass(), PMW);
   addMachineFunctionPass(RISCVInsertWriteVXRMPass(), PMW);
+  addMachineFunctionPass(RISCVInsertWriteVFPCFGPass(), PMW);
   addMachineFunctionPass(RISCVLandingPadSetupPass(), PMW);
   addMachineFunctionPass(RISCVVMV0EliminationPass(), PMW);
 }

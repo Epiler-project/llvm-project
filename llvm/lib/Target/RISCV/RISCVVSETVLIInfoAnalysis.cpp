@@ -313,8 +313,10 @@ DemandedFields getDemanded(const MachineInstr &MI, const RISCVSubtarget *ST) {
     Res.MaskPolicy = false;
   }
 
-  Res.AltFmt = RISCVII::getAltFmtType(MI.getDesc().TSFlags) !=
-               RISCVII::AltFmtType::DontCare;
+  Res.AltFmt = (ST->hasVendorXBDLRVV() && !ST->hasStdExtZvfbfa())
+                   ? false
+                   : (RISCVII::getAltFmtType(MI.getDesc().TSFlags) !=
+                      RISCVII::AltFmtType::DontCare);
   Res.TWiden = RISCVII::hasTWidenOp(MI.getDesc().TSFlags) ||
                RISCVInstrInfo::isXSfmmVectorConfigInstr(MI);
 
@@ -425,7 +427,10 @@ RISCVVSETVLIInfoAnalysis::computeInfoForInstr(const MachineInstr &MI) const {
 
   RISCVVType::VLMUL VLMul = RISCVII::getLMul(TSFlags);
 
-  bool AltFmt = RISCVII::getAltFmtType(TSFlags) == RISCVII::AltFmtType::AltFmt;
+  bool AltFmt = (ST->hasVendorXBDLRVV() && !ST->hasStdExtZvfbfa())
+                    ? false
+                    : (RISCVII::getAltFmtType(TSFlags) ==
+                       RISCVII::AltFmtType::AltFmt);
   InstrInfo.setAltFmt(AltFmt);
 
   unsigned Log2SEW = getSEWOp(MI).getImm();
