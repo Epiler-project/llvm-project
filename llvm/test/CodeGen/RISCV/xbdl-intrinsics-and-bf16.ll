@@ -1,3 +1,4 @@
+; RUN: opt -mtriple=riscv64 -mcpu=bdl-v1-mini -O3 -disable-output < %s
 ; RUN: llc -mtriple=riscv64 -mcpu=bdl-v1-mini -O2 -verify-machineinstrs < %s \
 ; RUN:   | FileCheck %s
 
@@ -176,6 +177,23 @@ define bfloat @test_scalar_bf16_roundtrip(float %x) #0 {
   ret bfloat %out
 }
 
+; 10. Verify @llvm.vector.reduce.f{maximum,minimum}num on <16 x bfloat> passes -O3 TTI & codegen.
+define bfloat @test_bf16_minmaxnum_reduction(<16 x bfloat> %v) #0 {
+; CHECK-LABEL: test_bf16_minmaxnum_reduction:
+; CHECK:       bdl.vsetfpcfg 2
+; CHECK:       vfmax.vv
+; CHECK:       ret
+  %mx = call bfloat @llvm.vector.reduce.fmaximumnum.v16bf16(<16 x bfloat> %v)
+  %mn = call bfloat @llvm.vector.reduce.fminimumnum.v16bf16(<16 x bfloat> %v)
+  %ins0 = insertelement <2 x bfloat> poison, bfloat %mx, i32 0
+  %ins1 = insertelement <2 x bfloat> %ins0, bfloat %mn, i32 1
+  %sum = call bfloat @llvm.vector.reduce.fmaximumnum.v2bf16(<2 x bfloat> %ins1)
+  ret bfloat %sum
+}
+
+declare bfloat @llvm.vector.reduce.fmaximumnum.v16bf16(<16 x bfloat>)
+declare bfloat @llvm.vector.reduce.fminimumnum.v16bf16(<16 x bfloat>)
+declare bfloat @llvm.vector.reduce.fmaximumnum.v2bf16(<2 x bfloat>)
 declare void @llvm.riscv.bdl.dmac.csrw(i32, i64)
 declare void @llvm.riscv.bdl.event.ctrl0.write(i32, i64)
 declare void @llvm.riscv.bdl.rvv.inquire.and.arrive(i32)
