@@ -180,6 +180,12 @@ createRISCVMCSubtargetInfo(const Triple &TT, StringRef CPU, StringRef FS) {
       X->hasFeature(RISCV::FeatureVendorXTTTensixWH))
     RISCVFeatures::validate(TT, X->getFeatureBits());
 
+  if (X->hasFeature(RISCV::FeatureVendorXBDLDMA) ||
+      X->hasFeature(RISCV::FeatureVendorXBDLEvt) ||
+      X->hasFeature(RISCV::FeatureVendorXBDLZtt) ||
+      X->hasFeature(RISCV::FeatureVendorXBDLRVV))
+    RISCVFeatures::validate(TT, X->getFeatureBits());
+
   return X;
 }
 

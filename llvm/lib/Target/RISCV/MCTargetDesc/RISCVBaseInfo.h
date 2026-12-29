@@ -983,6 +983,7 @@ namespace RISCV {
 Expected<bool> verifyTensixTargetFeatures(const Triple &TT, StringRef CPU,
                                          StringRef Features);
 Error verifyTensixFeatureBits(const Triple &TT, const FeatureBitset &Features);
+Error verifyBDLFeatureBits(const Triple &TT, const FeatureBitset &Features);
 struct VLSEGPseudo {
   uint16_t NF : 4;
   uint16_t Masked : 1;

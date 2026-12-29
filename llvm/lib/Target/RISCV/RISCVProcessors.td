@@ -1181,4 +1181,27 @@ def GAISLER_GR765 : RISCVProcessorModel<"gaisler-gr765",
                                          FeatureStdExtZkt],
                                         [TunePostRAScheduler]>;
 
+def BDL_V1_MINI : RISCVProcessorModel<"bdl-v1-mini",
+                                      NoSchedModel,
+                                      [Feature64Bit,
+                                       FeatureStdExtI,
+                                       FeatureStdExtM,
+                                       FeatureStdExtA,
+                                       FeatureStdExtF,
+                                       FeatureStdExtD,
+                                       FeatureStdExtZba,
+                                       FeatureStdExtZbb,
+                                       FeatureStdExtZbs,
+                                       FeatureStdExtZicsr,
+                                       FeatureStdExtZifencei,
+                                       FeatureStdExtZve32f,
+                                       FeatureStdExtZvl256b,
+                                       FeatureStdExtZvfh,
+                                       FeatureVendorXBDLDMA,
+                                       FeatureVendorXBDLEvt,
+                                       FeatureVendorXBDLZtt,
+                                       FeatureVendorXBDLRVV],
+                                      [TuneNoDefaultUnroll,
+                                       TunePostRAScheduler]>;
+
 // clang-format on

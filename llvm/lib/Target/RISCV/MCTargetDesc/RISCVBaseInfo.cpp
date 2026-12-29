@@ -117,6 +117,44 @@ Error verifyTensixFeatureBits(const Triple &TT, const FeatureBitset &FeatureBits
   return Error::success();
 }
 
+Error verifyBDLFeatureBits(const Triple &TT, const FeatureBitset &FeatureBits) {
+  bool HasDMA = FeatureBits[RISCV::FeatureVendorXBDLDMA];
+  bool HasEvt = FeatureBits[RISCV::FeatureVendorXBDLEvt];
+  bool HasZtt = FeatureBits[RISCV::FeatureVendorXBDLZtt];
+  bool HasRVV = FeatureBits[RISCV::FeatureVendorXBDLRVV];
+  if (!HasDMA && !HasEvt && !HasZtt && !HasRVV)
+    return Error::success();
+
+  if (TT.getArch() != Triple::riscv64 || !TT.isLittleEndian())
+    return createStringError("XBDL extensions require RV64 little-endian");
+
+  if (FeatureBits[RISCV::FeatureStdExtC] ||
+      FeatureBits[RISCV::FeatureStdExtZca] ||
+      FeatureBits[RISCV::FeatureStdExtZcb] ||
+      FeatureBits[RISCV::FeatureStdExtZcd] ||
+      FeatureBits[RISCV::FeatureStdExtZce] ||
+      FeatureBits[RISCV::FeatureStdExtZcf] ||
+      FeatureBits[RISCV::FeatureStdExtZclsd] ||
+      FeatureBits[RISCV::FeatureStdExtZcmop] ||
+      FeatureBits[RISCV::FeatureStdExtZcmp] ||
+      FeatureBits[RISCV::FeatureStdExtZcmt])
+    return createStringError("XBDL extensions are incompatible with C/Zc compressed extensions");
+
+  if (HasRVV) {
+    if (FeatureBits[RISCV::FeatureStdExtZvfbfmin] ||
+        FeatureBits[RISCV::FeatureStdExtZvfbfwma])
+      return createStringError(
+          "XBDLRVV is incompatible with Zvfbfmin/Zvfbfwma (BDLv1-mini switches SEW=16 FP16/BF16 via vfpcfg)");
+    if (FeatureBits[RISCV::FeatureStdExtV] ||
+        FeatureBits[RISCV::FeatureStdExtZve64x] ||
+        FeatureBits[RISCV::FeatureStdExtZve64f] ||
+        FeatureBits[RISCV::FeatureStdExtZve64d])
+      return createStringError(
+          "XBDLRVV is incompatible with V/Zve64* extensions (BDLv1-mini ELEN=32 forbids SEW=64)");
+  }
+  return Error::success();
+}
+
 const TensixInstructionInfo *getTensixInstructionByName(StringRef Name) {
   return lookupTensixInstructionByName(Name.upper());
 }
@@ -566,6 +604,8 @@ namespace RISCVFeatures {
 
 void validate(const Triple &TT, const FeatureBitset &FeatureBits) {
   if (Error E = RISCV::verifyTensixFeatureBits(TT, FeatureBits))
+    reportFatalUsageError(Twine(toString(std::move(E))));
+  if (Error E = RISCV::verifyBDLFeatureBits(TT, FeatureBits))
     reportFatalUsageError(Twine(toString(std::move(E))));
   if (TT.isArch64Bit() && !FeatureBits[RISCV::Feature64Bit])
     reportFatalUsageError("RV64 target requires an RV64 CPU");

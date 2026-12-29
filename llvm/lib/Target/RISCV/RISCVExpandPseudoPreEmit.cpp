@@ -59,6 +59,9 @@ class RISCVExpandPseudoPreEmitImpl final : public RISCVExpandPseudoImplBase {
 
   bool expandPseudoClearFPR64(MachineBasicBlock &MBB,
                               MachineBasicBlock::iterator MBBI) const;
+
+  bool expandBDLAtomicBundle(MachineBasicBlock &MBB,
+                             MachineBasicBlock::iterator MBBI) const;
 };
 
 class RISCVExpandPseudoPreEmitLegacy : public MachineFunctionPass {
@@ -167,6 +170,18 @@ bool RISCVExpandPseudoPreEmitImpl::expandMI(
     return expandPseudoReadVLENBViaVSETVLIX0(MBB, MBBI);
   case RISCV::PseudoClearFPR64:
     return expandPseudoClearFPR64(MBB, MBBI);
+  case RISCV::PseudoBDL_DMA_LAUNCH_RAW:
+  case RISCV::PseudoBDL_DMA_LAUNCH_CLR:
+  case RISCV::PseudoBDL_DMA_LAUNCH_ARRIVE:
+  case RISCV::PseudoBDL_DMA_LAUNCH_CLR_ARRIVE:
+  case RISCV::PseudoBDL_DMA_LAUNCH_WAIT:
+  case RISCV::PseudoBDL_DMA_LAUNCH_CLR_WAIT:
+  case RISCV::PseudoBDL_DMA_LAUNCH_WAIT_CLEAR:
+  case RISCV::PseudoBDL_DMA_LAUNCH_CLR_WAIT_CLEAR:
+  case RISCV::PseudoBDL_RVV_INQUIRE_ARRIVE:
+  case RISCV::PseudoBDL_RVM_CLEAR_FENCE:
+  case RISCV::PseudoBDL_RVM_INQUIRE_PHASE:
+    return expandBDLAtomicBundle(MBB, MBBI);
   }
 
   return false;
@@ -606,6 +621,107 @@ bool RISCVExpandPseudoPreEmitImpl::expandPseudoClearFPR64(
     BuildMI(MBB, MBBI, DL, TII->get(RISCV::FCVT_D_W), Dst)
         .addReg(RISCV::X0)
         .addImm(RISCVFPRndMode::RNE);
+  }
+
+  MBBI->eraseFromParent();
+  return true;
+}
+
+bool RISCVExpandPseudoPreEmitImpl::expandBDLAtomicBundle(
+    MachineBasicBlock &MBB, MachineBasicBlock::iterator MBBI) const {
+  const DebugLoc &DL = MBBI->getDebugLoc();
+  switch (MBBI->getOpcode()) {
+  case RISCV::PseudoBDL_DMA_LAUNCH_RAW:
+    BuildMI(MBB, MBBI, DL, TII->get(RISCV::BDL_DMALAUNCH))
+        .addReg(MBBI->getOperand(0).getReg());
+    break;
+  case RISCV::PseudoBDL_DMA_LAUNCH_CLR:
+    BuildMI(MBB, MBBI, DL, TII->get(RISCV::BDL_DMAC_CSRC))
+        .addImm(0x12)
+        .addReg(MBBI->getOperand(0).getReg());
+    BuildMI(MBB, MBBI, DL, TII->get(RISCV::BDL_DMALAUNCH))
+        .addReg(MBBI->getOperand(1).getReg());
+    break;
+  case RISCV::PseudoBDL_DMA_LAUNCH_ARRIVE:
+    BuildMI(MBB, MBBI, DL, TII->get(RISCV::BDL_DMA_EVENT_ARRIVE))
+        .addImm(MBBI->getOperand(0).getImm());
+    BuildMI(MBB, MBBI, DL, TII->get(RISCV::BDL_DMALAUNCH))
+        .addReg(MBBI->getOperand(1).getReg());
+    break;
+  case RISCV::PseudoBDL_DMA_LAUNCH_CLR_ARRIVE:
+    BuildMI(MBB, MBBI, DL, TII->get(RISCV::BDL_DMAC_CSRC))
+        .addImm(0x12)
+        .addReg(MBBI->getOperand(1).getReg());
+    BuildMI(MBB, MBBI, DL, TII->get(RISCV::BDL_DMA_EVENT_ARRIVE))
+        .addImm(MBBI->getOperand(0).getImm());
+    BuildMI(MBB, MBBI, DL, TII->get(RISCV::BDL_DMALAUNCH))
+        .addReg(MBBI->getOperand(2).getReg());
+    break;
+  case RISCV::PseudoBDL_DMA_LAUNCH_WAIT:
+    BuildMI(MBB, MBBI, DL, TII->get(RISCV::BDL_DMA_EVENT_WAIT))
+        .addImm(MBBI->getOperand(0).getImm())
+        .addReg(MBBI->getOperand(1).getReg());
+    BuildMI(MBB, MBBI, DL, TII->get(RISCV::BDL_DMALAUNCH))
+        .addReg(MBBI->getOperand(2).getReg());
+    break;
+  case RISCV::PseudoBDL_DMA_LAUNCH_CLR_WAIT:
+    BuildMI(MBB, MBBI, DL, TII->get(RISCV::BDL_DMAC_CSRC))
+        .addImm(0x12)
+        .addReg(MBBI->getOperand(2).getReg());
+    BuildMI(MBB, MBBI, DL, TII->get(RISCV::BDL_DMA_EVENT_WAIT))
+        .addImm(MBBI->getOperand(0).getImm())
+        .addReg(MBBI->getOperand(1).getReg());
+    BuildMI(MBB, MBBI, DL, TII->get(RISCV::BDL_DMALAUNCH))
+        .addReg(MBBI->getOperand(3).getReg());
+    break;
+  case RISCV::PseudoBDL_DMA_LAUNCH_WAIT_CLEAR:
+    BuildMI(MBB, MBBI, DL, TII->get(RISCV::BDL_DMA_EVENT_WAIT))
+        .addImm(MBBI->getOperand(0).getImm())
+        .addReg(MBBI->getOperand(1).getReg());
+    BuildMI(MBB, MBBI, DL, TII->get(RISCV::BDL_DMA_EVENT_CLEAR))
+        .addImm(MBBI->getOperand(0).getImm());
+    BuildMI(MBB, MBBI, DL, TII->get(RISCV::BDL_DMALAUNCH))
+        .addReg(MBBI->getOperand(2).getReg());
+    break;
+  case RISCV::PseudoBDL_DMA_LAUNCH_CLR_WAIT_CLEAR:
+    BuildMI(MBB, MBBI, DL, TII->get(RISCV::BDL_DMAC_CSRC))
+        .addImm(0x12)
+        .addReg(MBBI->getOperand(2).getReg());
+    BuildMI(MBB, MBBI, DL, TII->get(RISCV::BDL_DMA_EVENT_WAIT))
+        .addImm(MBBI->getOperand(0).getImm())
+        .addReg(MBBI->getOperand(1).getReg());
+    BuildMI(MBB, MBBI, DL, TII->get(RISCV::BDL_DMA_EVENT_CLEAR))
+        .addImm(MBBI->getOperand(0).getImm());
+    BuildMI(MBB, MBBI, DL, TII->get(RISCV::BDL_DMALAUNCH))
+        .addReg(MBBI->getOperand(3).getReg());
+    break;
+  case RISCV::PseudoBDL_RVV_INQUIRE_ARRIVE:
+    BuildMI(MBB, MBBI, DL, TII->get(RISCV::BDL_V_INQUIRE), RISCV::X0)
+        .addImm(MBBI->getOperand(0).getImm());
+    BuildMI(MBB, MBBI, DL, TII->get(RISCV::BDL_V_ARRIVE))
+        .addImm(MBBI->getOperand(0).getImm());
+    break;
+  case RISCV::PseudoBDL_RVM_CLEAR_FENCE:
+    BuildMI(MBB, MBBI, DL, TII->get(RISCV::BDL_M_CLEAR))
+        .addImm(MBBI->getOperand(0).getImm());
+    BuildMI(MBB, MBBI, DL, TII->get(RISCV::FENCE))
+        .addImm(RISCVFenceField::I | RISCVFenceField::O |
+                RISCVFenceField::R | RISCVFenceField::W)
+        .addImm(RISCVFenceField::I | RISCVFenceField::O |
+                RISCVFenceField::R | RISCVFenceField::W);
+    break;
+  case RISCV::PseudoBDL_RVM_INQUIRE_PHASE:
+    BuildMI(MBB, MBBI, DL, TII->get(RISCV::BDL_M_INQUIRE))
+        .addImm(MBBI->getOperand(1).getImm());
+    BuildMI(MBB, MBBI, DL, TII->get(RISCV::FENCE))
+        .addImm(RISCVFenceField::R | RISCVFenceField::W)
+        .addImm(RISCVFenceField::R | RISCVFenceField::W);
+    BuildMI(MBB, MBBI, DL, TII->get(RISCV::CSRRS), MBBI->getOperand(0).getReg())
+        .addImm(0x811)
+        .addReg(RISCV::X0);
+    break;
+  default:
+    llvm_unreachable("Unexpected BDL atomic bundle pseudo");
   }
 
   MBBI->eraseFromParent();

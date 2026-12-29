@@ -2013,6 +2013,36 @@ def HasXAIFET : Predicate<"Subtarget->hasXAIFET()">,
                           AssemblerPredicate<(all_of FeatureVendorXAIFET),
                           "'XAIFET' (AI Foundry ET Extension)">;
 
+def FeatureVendorXBDLDMA
+    : RISCVExtension<1, 0, "BDLv1-mini 5D DMA Extension">;
+def HasVendorXBDLDMA
+    : Predicate<"Subtarget->hasVendorXBDLDMA()">,
+      AssemblerPredicate<(all_of FeatureVendorXBDLDMA),
+                         "'XBDLDMA' (BDLv1-mini 5D DMA Extension)">;
+
+def FeatureVendorXBDLEvt
+    : RISCVExtension<1, 0, "BDLv1-mini Hardware Event Synchronization Extension">;
+def HasVendorXBDLEvt
+    : Predicate<"Subtarget->hasVendorXBDLEvt()">,
+      AssemblerPredicate<(all_of FeatureVendorXBDLEvt),
+                         "'XBDLEvt' (BDLv1-mini Hardware Event Extension)">;
+
+def FeatureVendorXBDLZtt
+    : RISCVExtension<1, 0, "BDLv1-mini Ztt V0.7 Matrix Extension">;
+def HasVendorXBDLZtt
+    : Predicate<"Subtarget->hasVendorXBDLZtt()">,
+      AssemblerPredicate<(all_of FeatureVendorXBDLZtt),
+                         "'XBDLZtt' (BDLv1-mini Ztt V0.7 Matrix Extension)">;
+
+def FeatureVendorXBDLRVV
+    : RISCVExtension<1, 0, "BDLv1-mini RVV Custom-2 and Modal BF16 Extension",
+                     [FeatureStdExtZve32f, FeatureStdExtZvl256b,
+                      FeatureStdExtZvfh]>;
+def HasVendorXBDLRVV
+    : Predicate<"Subtarget->hasVendorXBDLRVV()">,
+      AssemblerPredicate<(all_of FeatureVendorXBDLRVV),
+                         "'XBDLRVV' (BDLv1-mini RVV Custom-2 Extension)">;
+
 def FeatureVendorXCheriot
     : RISCVExtension<1, 0, "CHERIoT extension",
     [FeatureStdExtZca, FeatureStdExtE, FeatureStdExtM]>;
