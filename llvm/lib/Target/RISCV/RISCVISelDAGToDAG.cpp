@@ -5363,16 +5363,52 @@ bool RISCVDAGToDAGISel::selectBDLIntrinsic(SDNode *Node) {
 
   if (Opc == ISD::INTRINSIC_W_CHAIN) {
     unsigned IntNo = Node->getConstantOperandVal(1);
+    SDValue Chain = Node->getOperand(0);
     if (IntNo == Intrinsic::riscv_bdl_dmac_csrr) {
       if (!Subtarget->hasVendorXBDLDMA() || !Subtarget->is64Bit())
         report_fatal_error("bdl.dmac.csrr requires RV64 +xbdldma");
       uint64_t Id = Node->getConstantOperandVal(2);
       if (Id > 0x12)
         report_fatal_error("bdl.dmac.csrr CSR id out of range [0, 0x12]");
-      SDValue Ops[] = {CurDAG->getTargetConstant(Id, DL, XLenVT),
-                       Node->getOperand(0)};
+      SDValue Ops[] = {CurDAG->getTargetConstant(Id, DL, XLenVT), Chain};
       ReplaceNode(Node, CurDAG->getMachineNode(RISCV::BDL_DMAC_CSRR, DL,
                                                Node->getVTList(), Ops));
+      return true;
+    }
+    if (IntNo == Intrinsic::riscv_bdl_dma_poll_status) {
+      if (!Subtarget->hasVendorXBDLDMA() || !Subtarget->is64Bit())
+        report_fatal_error("bdl.dma.poll.status requires RV64 +xbdldma");
+      uint64_t HasGuard = Node->getConstantOperandVal(2);
+      SDValue Guard = Node->getOperand(3);
+      uint64_t ChMask = Node->getConstantOperandVal(4);
+      SDValue MaxIters = Node->getOperand(5);
+      uint64_t TrapOnErr = Node->getConstantOperandVal(6);
+      if (HasGuard > 1 || ChMask < 1 || ChMask > 3 || TrapOnErr > 1)
+        report_fatal_error("Invalid bdl.dma.poll.status immediate arguments");
+      SDValue Ops[] = {CurDAG->getTargetConstant(HasGuard, DL, XLenVT), Guard,
+                       CurDAG->getTargetConstant(ChMask, DL, XLenVT), MaxIters,
+                       CurDAG->getTargetConstant(TrapOnErr, DL, XLenVT), Chain};
+      SDNode *MN = CurDAG->getMachineNode(
+          RISCV::PseudoBDL_DMA_POLL_STATUS, DL,
+          CurDAG->getVTList(XLenVT, XLenVT, XLenVT, MVT::Other), Ops);
+      ReplaceUses(SDValue(Node, 0), SDValue(MN, 0));
+      ReplaceUses(SDValue(Node, 1), SDValue(MN, 3));
+      CurDAG->RemoveDeadNode(Node);
+      return true;
+    }
+    if (IntNo == Intrinsic::riscv_bdl_dma_g_wait_checked) {
+      if (!Subtarget->hasVendorXBDLDMA() || !Subtarget->is64Bit())
+        report_fatal_error("bdl.dma.g.wait.checked requires RV64 +xbdldma");
+      uint64_t Gid = Node->getConstantOperandVal(2);
+      if (Gid > 15)
+        report_fatal_error("bdl.dma.g.wait.checked gid out of range [0, 15]");
+      SDValue Ops[] = {CurDAG->getTargetConstant(Gid, DL, XLenVT), Chain};
+      SDNode *MN = CurDAG->getMachineNode(
+          RISCV::PseudoBDL_DMA_G_WAIT_CHECKED, DL,
+          CurDAG->getVTList(XLenVT, XLenVT, MVT::Other), Ops);
+      ReplaceUses(SDValue(Node, 0), SDValue(MN, 0));
+      ReplaceUses(SDValue(Node, 1), SDValue(MN, 2));
+      CurDAG->RemoveDeadNode(Node);
       return true;
     }
     return false;
@@ -5423,6 +5459,40 @@ bool RISCVDAGToDAGISel::selectBDLIntrinsic(SDNode *Node) {
       SDValue Ops[] = {CurDAG->getTargetConstant(Eid, DL, XLenVT), Mask, Chain};
       ReplaceNode(Node, CurDAG->getMachineNode(RISCV::BDL_EVENT_CTRL0_W, DL,
                                                Node->getVTList(), Ops));
+      return true;
+    }
+    case Intrinsic::riscv_bdl_event_cpu_poll_ge: {
+      if (!Subtarget->hasVendorXBDLEvt() || !Subtarget->is64Bit())
+        report_fatal_error("bdl.event.cpu.poll.ge requires RV64 +xbdlevt");
+      uint64_t Eid = Node->getConstantOperandVal(2);
+      if (Eid > 63)
+        report_fatal_error("bdl.event.cpu.poll.ge eid out of range [0, 63]");
+      SDValue Ops[] = {CurDAG->getTargetConstant(Eid, DL, XLenVT),
+                       Node->getOperand(3), Chain};
+      SDNode *MN = CurDAG->getMachineNode(
+          RISCV::PseudoBDL_EVENT_CPU_POLL_GE, DL,
+          CurDAG->getVTList(XLenVT, MVT::Other), Ops);
+      ReplaceUses(SDValue(Node, 0), SDValue(MN, 1));
+      CurDAG->RemoveDeadNode(Node);
+      return true;
+    }
+    case Intrinsic::riscv_bdl_rvv_inquire_and_arrive_dyn:
+    case Intrinsic::riscv_bdl_rvm_arrive_dyn: {
+      if (!Subtarget->hasVendorXBDLEvt() || !Subtarget->is64Bit())
+        report_fatal_error("bdl.{rvv,rvm}.arrive.dyn requires RV64 +xbdlevt");
+      uint64_t Eid = Node->getConstantOperandVal(2);
+      if (Eid > 63)
+        report_fatal_error("bdl.{rvv,rvm}.arrive.dyn eid out of range [0, 63]");
+      unsigned PseudoOpc =
+          (IntNo == Intrinsic::riscv_bdl_rvv_inquire_and_arrive_dyn)
+              ? RISCV::PseudoBDL_RVV_INQUIRE_ARRIVE_DYN
+              : RISCV::PseudoBDL_RVM_ARRIVE_DYN;
+      SDValue Ops[] = {CurDAG->getTargetConstant(Eid, DL, XLenVT),
+                       Node->getOperand(3), Chain};
+      SDNode *MN = CurDAG->getMachineNode(
+          PseudoOpc, DL, CurDAG->getVTList(XLenVT, MVT::Other), Ops);
+      ReplaceUses(SDValue(Node, 0), SDValue(MN, 1));
+      CurDAG->RemoveDeadNode(Node);
       return true;
     }
     case Intrinsic::riscv_bdl_dma_launch_bundle: {

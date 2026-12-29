@@ -393,7 +393,8 @@ let Predicates = [HasVendorXBDLRVV, IsRV64] in {
 // getInstSizeInBytes invariant holds strictly after post-RA scheduling.
 //===----------------------------------------------------------------------===//
 
-let isPseudo = 1, isCodeGenOnly = 1, hasSideEffects = 1, isConvergent = 1 in {
+let isPseudo = 1, isCodeGenOnly = 1, hasSideEffects = 1, isConvergent = 1,
+    isNotDuplicable = 1 in {
   let Predicates = [HasVendorXBDLDMA, IsRV64], mayLoad = 1, mayStore = 1 in {
     def PseudoBDL_DMA_LAUNCH_RAW
         : Pseudo<(outs), (ins GPR:$exec), []> {
@@ -427,6 +428,20 @@ let isPseudo = 1, isCodeGenOnly = 1, hasSideEffects = 1, isConvergent = 1 in {
         : Pseudo<(outs), (ins uimm6:$eid, GPRNoX0:$wait_shl2, GPRNoX0:$w1c, GPR:$exec), []> {
       let Size = 16;
     }
+    // Checked DMA_STATUS poll loop (exact dynamic size via getInstSizeInBytes, max 88B).
+    let Constraints = "@earlyclobber $rd,@earlyclobber $tmp1,@earlyclobber $tmp2" in
+    def PseudoBDL_DMA_POLL_STATUS
+        : Pseudo<(outs GPRNoX0:$rd, GPRNoX0:$tmp1, GPRNoX0:$tmp2),
+                 (ins i64imm:$has_guard, GPR:$guard, i64imm:$ch_mask,
+                      GPR:$max_iters, i64imm:$trap_on_err), []> {
+      let Size = 88;
+    }
+    // Checked dma.g.wait (`bdl.dma.g.wait` + `srli 16` + `beq` + `ebreak`, 16B).
+    let Constraints = "@earlyclobber $rd,@earlyclobber $tmp1" in
+    def PseudoBDL_DMA_G_WAIT_CHECKED
+        : Pseudo<(outs GPRNoX0:$rd, GPRNoX0:$tmp1), (ins uimm4:$gid), []> {
+      let Size = 16;
+    }
   }
 
   let Predicates = [HasVendorXBDLEvt, IsRV64], mayLoad = 1, mayStore = 1 in {
@@ -442,8 +457,26 @@ let isPseudo = 1, isCodeGenOnly = 1, hasSideEffects = 1, isConvergent = 1 in {
     def PseudoBDL_RVM_INQUIRE_PHASE : Pseudo<(outs GPR:$rd), (ins uimm6:$eid), []> {
       let Size = 12;
     }
+    // CPU monotonic event poll (`bdl.event.count.r` + `bltu`, 8B).
+    let Constraints = "@earlyclobber $tmp1" in
+    def PseudoBDL_EVENT_CPU_POLL_GE
+        : Pseudo<(outs GPRNoX0:$tmp1), (ins uimm6:$eid, GPR:$exp_cnt), []> {
+      let Size = 8;
+    }
+    // Dynamic-count RVV inquire+arrive loop (`beq` + `addi` + `v.inquire` + `v.arrive` + `addi` + `bne`, 24B).
+    let Constraints = "@earlyclobber $tmp1" in
+    def PseudoBDL_RVV_INQUIRE_ARRIVE_DYN
+        : Pseudo<(outs GPRNoX0:$tmp1), (ins uimm6:$eid, GPR:$cnt), []> {
+      let Size = 24;
+    }
+    // Dynamic-count RVM arrive loop (`beq` + `addi` + `m.arrive` + `addi` + `bne`, 20B).
+    let Constraints = "@earlyclobber $tmp1" in
+    def PseudoBDL_RVM_ARRIVE_DYN
+        : Pseudo<(outs GPRNoX0:$tmp1), (ins uimm6:$eid, GPR:$cnt), []> {
+      let Size = 20;
+    }
   }
-} // isPseudo = 1, hasSideEffects = 1, isConvergent = 1
+} // isPseudo = 1, hasSideEffects = 1, isConvergent = 1, isNotDuplicable = 1
 
 //===----------------------------------------------------------------------===//
 // D6 Custom-2 RISCVVPseudo Definitions (Full RISCVInsertVSETVLI Integration)

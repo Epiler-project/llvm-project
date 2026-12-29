@@ -62,6 +62,10 @@ class RISCVExpandPseudoPreEmitImpl final : public RISCVExpandPseudoImplBase {
 
   bool expandBDLAtomicBundle(MachineBasicBlock &MBB,
                              MachineBasicBlock::iterator MBBI) const;
+
+  bool expandBDLSyncPollPseudo(MachineBasicBlock &MBB,
+                               MachineBasicBlock::iterator MBBI,
+                               MachineBasicBlock::iterator &NextMBBI) const;
 };
 
 class RISCVExpandPseudoPreEmitLegacy : public MachineFunctionPass {
@@ -182,6 +186,12 @@ bool RISCVExpandPseudoPreEmitImpl::expandMI(
   case RISCV::PseudoBDL_RVM_CLEAR_FENCE:
   case RISCV::PseudoBDL_RVM_INQUIRE_PHASE:
     return expandBDLAtomicBundle(MBB, MBBI);
+  case RISCV::PseudoBDL_DMA_POLL_STATUS:
+  case RISCV::PseudoBDL_DMA_G_WAIT_CHECKED:
+  case RISCV::PseudoBDL_EVENT_CPU_POLL_GE:
+  case RISCV::PseudoBDL_RVV_INQUIRE_ARRIVE_DYN:
+  case RISCV::PseudoBDL_RVM_ARRIVE_DYN:
+    return expandBDLSyncPollPseudo(MBB, MBBI, NextMBBI);
   }
 
   return false;
@@ -726,6 +736,293 @@ bool RISCVExpandPseudoPreEmitImpl::expandBDLAtomicBundle(
 
   MBBI->eraseFromParent();
   return true;
+}
+
+bool RISCVExpandPseudoPreEmitImpl::expandBDLSyncPollPseudo(
+    MachineBasicBlock &MBB, MachineBasicBlock::iterator MBBI,
+    MachineBasicBlock::iterator &NextMBBI) const {
+  MachineFunction *MF = MBB.getParent();
+  MachineInstr &MI = *MBBI;
+  const DebugLoc &DL = MI.getDebugLoc();
+  const unsigned Opc = MI.getOpcode();
+
+  SmallVector<MachineBasicBlock *, 8> NewBBs;
+  auto makeBB = [&]() -> MachineBasicBlock * {
+    auto *BB = MF->CreateMachineBasicBlock(MBB.getBasicBlock());
+    NewBBs.push_back(BB);
+    return BB;
+  };
+  auto insertNewBBsAndSpliceCont = [&](MachineBasicBlock *ContBB) {
+    MachineFunction::iterator InsertPt = std::next(MBB.getIterator());
+    for (MachineBasicBlock *BB : NewBBs)
+      MF->insert(InsertPt, BB);
+    ContBB->splice(ContBB->end(), &MBB, std::next(MBBI), MBB.end());
+    ContBB->transferSuccessors(&MBB);
+  };
+  auto finalizeExpansion = [&]() {
+    NextMBBI = MBB.end();
+    MI.eraseFromParent();
+    LivePhysRegs LiveRegs;
+    for (int Pass = 0; Pass < 2; ++Pass) {
+      for (MachineBasicBlock *BB : llvm::reverse(NewBBs)) {
+        BB->clearLiveIns();
+        computeAndAddLiveIns(LiveRegs, *BB);
+      }
+    }
+  };
+
+  if (Opc == RISCV::PseudoBDL_DMA_POLL_STATUS) {
+    const Register Rd = MI.getOperand(0).getReg();
+    const Register Tmp1 = MI.getOperand(1).getReg();
+    const Register Tmp2 = MI.getOperand(2).getReg();
+    const bool HasGuard = MI.getOperand(3).getImm() != 0;
+    const Register Guard = MI.getOperand(4).getReg();
+    const uint64_t ChMask = MI.getOperand(5).getImm();
+    const Register MaxIters = MI.getOperand(6).getReg();
+    const bool TrapOnErr = MI.getOperand(7).getImm() != 0;
+
+    MachineBasicBlock *PollHeadBB = makeBB();
+    MachineBasicBlock *CheckErrBB = HasGuard ? makeBB() : nullptr;
+    MachineBasicBlock *CheckBusyBB = makeBB();
+    MachineBasicBlock *CheckDone0BB = makeBB();
+    MachineBasicBlock *CheckDone1BB = (ChMask == 3u) ? makeBB() : nullptr;
+    MachineBasicBlock *RetryBB = makeBB();
+    MachineBasicBlock *TrapBB = TrapOnErr ? makeBB() : nullptr;
+    MachineBasicBlock *GuardZeroBB = HasGuard ? makeBB() : nullptr;
+    MachineBasicBlock *ContBB = makeBB();
+    MachineBasicBlock *ErrTarget = TrapOnErr ? TrapBB : ContBB;
+
+    insertNewBBsAndSpliceCont(ContBB);
+
+    // Initialize bounded countdown and fall unconditionally into PollHeadBB so
+    // `bdl.dmac.csrr Rd, 0x12` (pure RO CSR read) strictly dominates ContBB even
+    // when HasGuard == true (required by Step-8 1:N bundle CFG dominance).
+    BuildMI(MBB, MBBI, DL, TII->get(RISCV::ADDI), Tmp2)
+        .addReg(MaxIters)
+        .addImm(0);
+    MBB.addSuccessor(PollHeadBB);
+
+    // PollHeadBB: read DMA_STATUS; if HasGuard && Guard == 0, exit immediately
+    // via GuardZeroBB (returning 0) without error/BUSY/DONE checks or spinning.
+    BuildMI(PollHeadBB, DL, TII->get(RISCV::BDL_DMAC_CSRR), Rd).addImm(0x12);
+    MachineBasicBlock *ErrBlk = PollHeadBB;
+    if (HasGuard) {
+      BuildMI(PollHeadBB, DL, TII->get(RISCV::BEQ))
+          .addReg(Guard)
+          .addReg(RISCV::X0)
+          .addMBB(GuardZeroBB);
+      PollHeadBB->addSuccessor(GuardZeroBB);
+      PollHeadBB->addSuccessor(CheckErrBB);
+      ErrBlk = CheckErrBB;
+    }
+
+    // Check mandatory error mask 0x40084008.
+    BuildMI(ErrBlk, DL, TII->get(RISCV::LUI), Tmp1).addImm(0x40084);
+    BuildMI(ErrBlk, DL, TII->get(RISCV::ADDI), Tmp1)
+        .addReg(Tmp1)
+        .addImm(0x8);
+    BuildMI(ErrBlk, DL, TII->get(RISCV::AND), Tmp1).addReg(Rd).addReg(Tmp1);
+    BuildMI(ErrBlk, DL, TII->get(RISCV::BNE))
+        .addReg(Tmp1)
+        .addReg(RISCV::X0)
+        .addMBB(ErrTarget);
+    ErrBlk->addSuccessor(ErrTarget);
+    ErrBlk->addSuccessor(CheckBusyBB);
+
+    // CheckBusyBB: verify channel BUSY == 0.
+    if (ChMask == 1u) {
+      BuildMI(CheckBusyBB, DL, TII->get(RISCV::ANDI), Tmp1)
+          .addReg(Rd)
+          .addImm(0x2);
+    } else if (ChMask == 2u) {
+      BuildMI(CheckBusyBB, DL, TII->get(RISCV::LUI), Tmp1).addImm(0x20);
+      BuildMI(CheckBusyBB, DL, TII->get(RISCV::AND), Tmp1)
+          .addReg(Rd)
+          .addReg(Tmp1);
+    } else {
+      BuildMI(CheckBusyBB, DL, TII->get(RISCV::LUI), Tmp1).addImm(0x20);
+      BuildMI(CheckBusyBB, DL, TII->get(RISCV::ADDI), Tmp1)
+          .addReg(Tmp1)
+          .addImm(0x2);
+      BuildMI(CheckBusyBB, DL, TII->get(RISCV::AND), Tmp1)
+          .addReg(Rd)
+          .addReg(Tmp1);
+    }
+    BuildMI(CheckBusyBB, DL, TII->get(RISCV::BNE))
+        .addReg(Tmp1)
+        .addReg(RISCV::X0)
+        .addMBB(RetryBB);
+    CheckBusyBB->addSuccessor(RetryBB);
+    CheckBusyBB->addSuccessor(CheckDone0BB);
+
+    // CheckDone0BB (+ CheckDone1BB when ChMask == 3): verify DONE == 1.
+    if (ChMask == 1u) {
+      BuildMI(CheckDone0BB, DL, TII->get(RISCV::ANDI), Tmp1)
+          .addReg(Rd)
+          .addImm(0x4);
+      BuildMI(CheckDone0BB, DL, TII->get(RISCV::BNE))
+          .addReg(Tmp1)
+          .addReg(RISCV::X0)
+          .addMBB(ContBB);
+      CheckDone0BB->addSuccessor(ContBB);
+      CheckDone0BB->addSuccessor(RetryBB);
+    } else if (ChMask == 2u) {
+      BuildMI(CheckDone0BB, DL, TII->get(RISCV::LUI), Tmp1).addImm(0x40);
+      BuildMI(CheckDone0BB, DL, TII->get(RISCV::AND), Tmp1)
+          .addReg(Rd)
+          .addReg(Tmp1);
+      BuildMI(CheckDone0BB, DL, TII->get(RISCV::BNE))
+          .addReg(Tmp1)
+          .addReg(RISCV::X0)
+          .addMBB(ContBB);
+      CheckDone0BB->addSuccessor(ContBB);
+      CheckDone0BB->addSuccessor(RetryBB);
+    } else {
+      BuildMI(CheckDone0BB, DL, TII->get(RISCV::ANDI), Tmp1)
+          .addReg(Rd)
+          .addImm(0x4);
+      BuildMI(CheckDone0BB, DL, TII->get(RISCV::BEQ))
+          .addReg(Tmp1)
+          .addReg(RISCV::X0)
+          .addMBB(RetryBB);
+      CheckDone0BB->addSuccessor(RetryBB);
+      CheckDone0BB->addSuccessor(CheckDone1BB);
+
+      BuildMI(CheckDone1BB, DL, TII->get(RISCV::LUI), Tmp1).addImm(0x40);
+      BuildMI(CheckDone1BB, DL, TII->get(RISCV::AND), Tmp1)
+          .addReg(Rd)
+          .addReg(Tmp1);
+      BuildMI(CheckDone1BB, DL, TII->get(RISCV::BNE))
+          .addReg(Tmp1)
+          .addReg(RISCV::X0)
+          .addMBB(ContBB);
+      CheckDone1BB->addSuccessor(ContBB);
+      CheckDone1BB->addSuccessor(RetryBB);
+    }
+
+    // RetryBB: bounded countdown.
+    BuildMI(RetryBB, DL, TII->get(RISCV::ADDI), Tmp2).addReg(Tmp2).addImm(-1);
+    BuildMI(RetryBB, DL, TII->get(RISCV::BNE))
+        .addReg(Tmp2)
+        .addReg(RISCV::X0)
+        .addMBB(PollHeadBB);
+    if (!TrapOnErr && HasGuard) {
+      // Jump over GuardZeroBB so a timeout returns the real status instead of 0.
+      BuildMI(RetryBB, DL, TII->get(RISCV::PseudoBR)).addMBB(ContBB);
+    }
+    RetryBB->addSuccessor(PollHeadBB);
+    RetryBB->addSuccessor(ErrTarget);
+
+    if (TrapOnErr) {
+      BuildMI(TrapBB, DL, TII->get(RISCV::EBREAK));
+      if (HasGuard) {
+        // Jump over GuardZeroBB cleanly into ContBB so DecodedFunctionCFG sees
+        // TrapBB strictly reaching ContBB without executing GuardZeroBB.
+        BuildMI(TrapBB, DL, TII->get(RISCV::PseudoBR)).addMBB(ContBB);
+      }
+      TrapBB->addSuccessor(ContBB);
+    }
+
+    if (HasGuard) {
+      BuildMI(GuardZeroBB, DL, TII->get(RISCV::ADDI), Rd)
+          .addReg(RISCV::X0)
+          .addImm(0);
+      GuardZeroBB->addSuccessor(ContBB);
+    }
+
+    finalizeExpansion();
+    return true;
+  }
+
+  if (Opc == RISCV::PseudoBDL_DMA_G_WAIT_CHECKED) {
+    const Register Rd = MI.getOperand(0).getReg();
+    const Register Tmp1 = MI.getOperand(1).getReg();
+    const int64_t Gid = MI.getOperand(2).getImm();
+
+    MachineBasicBlock *TrapBB = makeBB();
+    MachineBasicBlock *ContBB = makeBB();
+    insertNewBBsAndSpliceCont(ContBB);
+
+    BuildMI(MBB, MBBI, DL, TII->get(RISCV::BDL_DMA_G_WAIT), Rd).addImm(Gid);
+    BuildMI(MBB, MBBI, DL, TII->get(RISCV::SRLI), Tmp1).addReg(Rd).addImm(16);
+    BuildMI(MBB, MBBI, DL, TII->get(RISCV::BEQ))
+        .addReg(Tmp1)
+        .addReg(RISCV::X0)
+        .addMBB(ContBB);
+    MBB.addSuccessor(ContBB);
+    MBB.addSuccessor(TrapBB);
+
+    BuildMI(TrapBB, DL, TII->get(RISCV::EBREAK));
+    TrapBB->addSuccessor(ContBB);
+
+    finalizeExpansion();
+    return true;
+  }
+
+  if (Opc == RISCV::PseudoBDL_EVENT_CPU_POLL_GE) {
+    const Register Tmp1 = MI.getOperand(0).getReg();
+    const int64_t Eid = MI.getOperand(1).getImm();
+    const Register ExpCnt = MI.getOperand(2).getReg();
+
+    MachineBasicBlock *PollBB = makeBB();
+    MachineBasicBlock *ContBB = makeBB();
+    insertNewBBsAndSpliceCont(ContBB);
+
+    MBB.addSuccessor(PollBB);
+
+    BuildMI(PollBB, DL, TII->get(RISCV::BDL_EVENT_COUNT_R), Tmp1).addImm(Eid);
+    BuildMI(PollBB, DL, TII->get(RISCV::BLTU))
+        .addReg(Tmp1)
+        .addReg(ExpCnt)
+        .addMBB(PollBB);
+    PollBB->addSuccessor(PollBB);
+    PollBB->addSuccessor(ContBB);
+
+    finalizeExpansion();
+    return true;
+  }
+
+  if (Opc == RISCV::PseudoBDL_RVV_INQUIRE_ARRIVE_DYN ||
+      Opc == RISCV::PseudoBDL_RVM_ARRIVE_DYN) {
+    const Register Tmp1 = MI.getOperand(0).getReg();
+    const int64_t Eid = MI.getOperand(1).getImm();
+    const Register Cnt = MI.getOperand(2).getReg();
+
+    MachineBasicBlock *InitBB = makeBB();
+    MachineBasicBlock *LoopBB = makeBB();
+    MachineBasicBlock *ContBB = makeBB();
+    insertNewBBsAndSpliceCont(ContBB);
+
+    BuildMI(MBB, MBBI, DL, TII->get(RISCV::BEQ))
+        .addReg(Cnt)
+        .addReg(RISCV::X0)
+        .addMBB(ContBB);
+    MBB.addSuccessor(ContBB);
+    MBB.addSuccessor(InitBB);
+
+    BuildMI(InitBB, DL, TII->get(RISCV::ADDI), Tmp1).addReg(Cnt).addImm(0);
+    InitBB->addSuccessor(LoopBB);
+
+    if (Opc == RISCV::PseudoBDL_RVV_INQUIRE_ARRIVE_DYN) {
+      BuildMI(LoopBB, DL, TII->get(RISCV::BDL_V_INQUIRE), RISCV::X0)
+          .addImm(Eid);
+      BuildMI(LoopBB, DL, TII->get(RISCV::BDL_V_ARRIVE)).addImm(Eid);
+    } else {
+      BuildMI(LoopBB, DL, TII->get(RISCV::BDL_M_ARRIVE)).addImm(Eid);
+    }
+    BuildMI(LoopBB, DL, TII->get(RISCV::ADDI), Tmp1).addReg(Tmp1).addImm(-1);
+    BuildMI(LoopBB, DL, TII->get(RISCV::BNE))
+        .addReg(Tmp1)
+        .addReg(RISCV::X0)
+        .addMBB(LoopBB);
+    LoopBB->addSuccessor(LoopBB);
+    LoopBB->addSuccessor(ContBB);
+
+    finalizeExpansion();
+    return true;
+  }
+
+  llvm_unreachable("Unexpected BDL sync-poll pseudo");
 }
 
 char RISCVExpandPseudoPreEmitLegacy::ID = 0;

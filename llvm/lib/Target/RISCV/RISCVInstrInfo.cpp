@@ -2198,6 +2198,16 @@ unsigned RISCVInstrInfo::getInstSizeInBytes(const MachineInstr &MI) const {
   }
 
   switch (Opcode) {
+  case RISCV::PseudoBDL_DMA_POLL_STATUS: {
+    uint64_t HasGuard = MI.getOperand(3).getImm();
+    uint64_t ChMask = MI.getOperand(5).getImm();
+    uint64_t TrapOnErr = MI.getOperand(7).getImm();
+    unsigned N = 1u + 5u + (HasGuard ? 4u : 0u) +
+                 (ChMask == 1u ? 2u : (ChMask == 2u ? 3u : 4u)) +
+                 (ChMask == 1u ? 2u : (ChMask == 2u ? 3u : 5u)) + 2u +
+                 (TrapOnErr ? 1u : 0u);
+    return 4u * N;
+  }
   case RISCV::PseudoMV_FPR16INX:
   case RISCV::PseudoMV_FPR32INX:
   case RISCV::PseudoClearGPR:

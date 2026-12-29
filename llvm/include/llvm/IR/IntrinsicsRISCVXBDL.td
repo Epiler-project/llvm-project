@@ -72,6 +72,23 @@ let TargetPrefix = "riscv" in {
                 [IntrHasSideEffects, IntrNoDuplicate, IntrConvergent,
                  ImmArg<ArgIndex<0>>, ImmArg<ArgIndex<1>>, ImmArg<ArgIndex<2>>]>;
 
+  // Atomic PreEmit checked DMA status poll loop:
+  //   (has_guard: i32 {0,1}, guard: i64, ch_mask: i32 {1,2,3},
+  //    max_iters: i64, trap_on_err: i32 {0,1}) -> final DMA_STATUS (i64)
+  // Expanded in RISCVExpandPseudoPreEmit so -O3 CFG passes and RegAlloc never
+  // delete, duplicate, tail-merge, or stack-spill DMA_STATUS error/BUSY/DONE masks.
+  def int_riscv_bdl_dma_poll_status :
+      Intrinsic<[llvm_i64_ty],
+                [llvm_i32_ty, llvm_i64_ty, llvm_i32_ty, llvm_i64_ty, llvm_i32_ty],
+                [IntrHasSideEffects, IntrNoDuplicate, IntrConvergent,
+                 ImmArg<ArgIndex<0>>, ImmArg<ArgIndex<2>>, ImmArg<ArgIndex<4>>]>;
+
+  // Atomic PreEmit checked DMA group wait (`bdl.dma.g.wait` + `srli 16` + trap).
+  def int_riscv_bdl_dma_g_wait_checked :
+      Intrinsic<[llvm_i64_ty], [llvm_i32_ty],
+                [IntrHasSideEffects, IntrNoDuplicate, IntrConvergent,
+                 ImmArg<ArgIndex<0>>]>;
+
   //===--------------------------------------------------------------------===//
   // D2-D4: Hardware Event Intrinsics (`0x0B, f3=001/010/011`, `+xbdlevt`)
   //===--------------------------------------------------------------------===//
@@ -85,6 +102,12 @@ let TargetPrefix = "riscv" in {
       Intrinsic<[llvm_i64_ty], [llvm_i32_ty],
                 [IntrHasSideEffects, ImmArg<ArgIndex<0>>]>;
 
+  // Atomic PreEmit CPU monotonic event count poll (`bdl.event.count.r` + `bltu`).
+  def int_riscv_bdl_event_cpu_poll_ge :
+      Intrinsic<[], [llvm_i32_ty, llvm_i64_ty],
+                [IntrHasSideEffects, IntrNoDuplicate, IntrConvergent,
+                 ImmArg<ArgIndex<0>>]>;
+
   // D3: RVV Event
   def int_riscv_bdl_rvv_inquire_master_id :
       Intrinsic<[llvm_i64_ty], [llvm_i32_ty],
@@ -92,6 +115,11 @@ let TargetPrefix = "riscv" in {
 
   def int_riscv_bdl_rvv_inquire_and_arrive :
       Intrinsic<[], [llvm_i32_ty],
+                [IntrHasSideEffects, IntrNoDuplicate, IntrConvergent,
+                 ImmArg<ArgIndex<0>>]>;
+
+  def int_riscv_bdl_rvv_inquire_and_arrive_dyn :
+      Intrinsic<[], [llvm_i32_ty, llvm_i64_ty],
                 [IntrHasSideEffects, IntrNoDuplicate, IntrConvergent,
                  ImmArg<ArgIndex<0>>]>;
 
@@ -107,6 +135,11 @@ let TargetPrefix = "riscv" in {
   def int_riscv_bdl_rvm_arrive :
       Intrinsic<[], [llvm_i32_ty],
                 [IntrHasSideEffects, ImmArg<ArgIndex<0>>]>;
+
+  def int_riscv_bdl_rvm_arrive_dyn :
+      Intrinsic<[], [llvm_i32_ty, llvm_i64_ty],
+                [IntrHasSideEffects, IntrNoDuplicate, IntrConvergent,
+                 ImmArg<ArgIndex<0>>]>;
 
   def int_riscv_bdl_rvm_wfe :
       Intrinsic<[], [llvm_i32_ty, llvm_i64_ty],

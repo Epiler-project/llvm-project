@@ -191,6 +191,40 @@ define bfloat @test_bf16_minmaxnum_reduction(<16 x bfloat> %v) #0 {
   ret bfloat %sum
 }
 
+; 11. Verify PreEmit sync-poll pseudos preserve exact 1:1 physical sync ops (even
+;     with constant guard=0) and inline error/BUSY/DONE masks without spilling.
+define i64 @test_preemit_sync_poll_pseudos(i64 %exp, i64 %cnt) #0 {
+; CHECK-LABEL: test_preemit_sync_poll_pseudos:
+; CHECK:       bdl.dmac.csrr {{[a-z0-9]+}}, 18
+; CHECK-NEXT:  beqz zero,
+; CHECK:       lui {{[a-z0-9]+}}, 262276
+; CHECK:       addi {{[a-z0-9]+}}, {{[a-z0-9]+}}, 8
+; CHECK:       ebreak
+; CHECK:       j .LBB
+; CHECK:       li {{[a-z0-9]+}}, 0
+; CHECK:       bdl.dma.g.wait {{[a-z0-9]+}}, 2
+; CHECK:       srli {{[a-z0-9]+}}, {{[a-z0-9]+}}, 16
+; CHECK:       ebreak
+; CHECK:       bdl.event.count.r {{[a-z0-9]+}}, 3
+; CHECK:       bltu
+; CHECK:       bdl.v.inquire zero, 4
+; CHECK-NEXT:  bdl.v.arrive 4
+; CHECK:       bdl.m.arrive 5
+; CHECK:       ret
+  %st = call i64 @llvm.riscv.bdl.dma.poll.status(i32 1, i64 0, i32 3, i64 1024, i32 1)
+  %gw = call i64 @llvm.riscv.bdl.dma.g.wait.checked(i32 2)
+  call void @llvm.riscv.bdl.event.cpu.poll.ge(i32 3, i64 %exp)
+  call void @llvm.riscv.bdl.rvv.inquire.and.arrive.dyn(i32 4, i64 %cnt)
+  call void @llvm.riscv.bdl.rvm.arrive.dyn(i32 5, i64 %cnt)
+  %res = or i64 %st, %gw
+  ret i64 %res
+}
+
+declare i64 @llvm.riscv.bdl.dma.poll.status(i32, i64, i32, i64, i32)
+declare i64 @llvm.riscv.bdl.dma.g.wait.checked(i32)
+declare void @llvm.riscv.bdl.event.cpu.poll.ge(i32, i64)
+declare void @llvm.riscv.bdl.rvv.inquire.and.arrive.dyn(i32, i64)
+declare void @llvm.riscv.bdl.rvm.arrive.dyn(i32, i64)
 declare bfloat @llvm.vector.reduce.fmaximumnum.v16bf16(<16 x bfloat>)
 declare bfloat @llvm.vector.reduce.fminimumnum.v16bf16(<16 x bfloat>)
 declare bfloat @llvm.vector.reduce.fmaximumnum.v2bf16(<2 x bfloat>)
