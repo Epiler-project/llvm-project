@@ -1,0 +1,1705 @@
+From 4098a0be716a523935e78626018cdf4461d0f94f Mon Sep 17 00:00:00 2001
+From: Shihao Gao <1574987177@qq.com>
+Date: Tue, 29 Dec 2026 14:18:01 +0000
+Subject: [PATCH] feat(riscv,bdl): add native VLEN=256 bf16 lowering and
+ RISCVInsertWriteVFPCFG pass
+
+---
+ llvm/lib/Target/RISCV/CMakeLists.txt          |   1 +
+ llvm/lib/Target/RISCV/RISCV.h                 |  10 +
+ .../Target/RISCV/RISCVCodeGenPassBuilder.cpp  |   1 +
+ llvm/lib/Target/RISCV/RISCVISelDAGToDAG.cpp   | 659 +++++++++++++++++-
+ llvm/lib/Target/RISCV/RISCVISelDAGToDAG.h     |   2 +
+ llvm/lib/Target/RISCV/RISCVISelLowering.cpp   |  53 +-
+ .../Target/RISCV/RISCVInsertWriteVFPCFG.cpp   | 484 +++++++++++++
+ llvm/lib/Target/RISCV/RISCVPassRegistry.def   |   1 +
+ llvm/lib/Target/RISCV/RISCVSubtarget.h        |   6 +-
+ llvm/lib/Target/RISCV/RISCVTargetMachine.cpp  |   2 +
+ .../Target/RISCV/RISCVVSETVLIInfoAnalysis.cpp |  11 +-
+ .../CodeGen/RISCV/xbdl-intrinsics-and-bf16.ll | 198 ++++++
+ llvm/test/CodeGen/RISCV/xbdl-invalid-isel.ll  |  34 +
+ 13 files changed, 1451 insertions(+), 11 deletions(-)
+ create mode 100644 llvm/lib/Target/RISCV/RISCVInsertWriteVFPCFG.cpp
+ create mode 100644 llvm/test/CodeGen/RISCV/xbdl-intrinsics-and-bf16.ll
+ create mode 100644 llvm/test/CodeGen/RISCV/xbdl-invalid-isel.ll
+
+diff --git a/llvm/lib/Target/RISCV/CMakeLists.txt b/llvm/lib/Target/RISCV/CMakeLists.txt
+index 1225d4357cac..cf56d891c81b 100644
+--- a/llvm/lib/Target/RISCV/CMakeLists.txt
++++ b/llvm/lib/Target/RISCV/CMakeLists.txt
+@@ -54,6 +54,7 @@ add_llvm_target(RISCVCodeGen
+   RISCVIndirectBranchTracking.cpp
+   RISCVInsertReadWriteCSR.cpp
+   RISCVInsertVSETVLI.cpp
++  RISCVInsertWriteVFPCFG.cpp
+   RISCVInsertWriteVXRM.cpp
+   RISCVInstrInfo.cpp
+   RISCVInterleavedAccess.cpp
+diff --git a/llvm/lib/Target/RISCV/RISCV.h b/llvm/lib/Target/RISCV/RISCV.h
+index 68b2503d6812..d58697e37b28 100644
+--- a/llvm/lib/Target/RISCV/RISCV.h
++++ b/llvm/lib/Target/RISCV/RISCV.h
+@@ -248,6 +248,16 @@ public:
+ FunctionPass *createRISCVInsertWriteVXRMLegacyPass();
+ void initializeRISCVInsertWriteVXRMLegacyPass(PassRegistry &);
+ 
++class RISCVInsertWriteVFPCFGPass
++    : public RequiredPassInfoMixin<RISCVInsertWriteVFPCFGPass> {
++public:
++  PreservedAnalyses run(MachineFunction &MF,
++                        MachineFunctionAnalysisManager &MFAM);
++};
++
++FunctionPass *createRISCVInsertWriteVFPCFGLegacyPass();
++void initializeRISCVInsertWriteVFPCFGLegacyPass(PassRegistry &);
++
+ class RISCVRedundantCopyEliminationPass
+     : public OptionalPassInfoMixin<RISCVRedundantCopyEliminationPass> {
+ public:
+diff --git a/llvm/lib/Target/RISCV/RISCVCodeGenPassBuilder.cpp b/llvm/lib/Target/RISCV/RISCVCodeGenPassBuilder.cpp
+index 18f2def7b542..fd096e55369e 100644
+--- a/llvm/lib/Target/RISCV/RISCVCodeGenPassBuilder.cpp
++++ b/llvm/lib/Target/RISCV/RISCVCodeGenPassBuilder.cpp
+@@ -221,6 +221,7 @@ void RISCVCodeGenPassBuilder::addPreRegAlloc(PassManagerWrapper &PMW) {
+ 
+   addMachineFunctionPass(RISCVInsertReadWriteCSRPass(), PMW);
+   addMachineFunctionPass(RISCVInsertWriteVXRMPass(), PMW);
++  addMachineFunctionPass(RISCVInsertWriteVFPCFGPass(), PMW);
+   addMachineFunctionPass(RISCVLandingPadSetupPass(), PMW);
+   addMachineFunctionPass(RISCVVMV0EliminationPass(), PMW);
+ }
+diff --git a/llvm/lib/Target/RISCV/RISCVISelDAGToDAG.cpp b/llvm/lib/Target/RISCV/RISCVISelDAGToDAG.cpp
+index b52c2a96288e..6517ec1b0227 100644
+--- a/llvm/lib/Target/RISCV/RISCVISelDAGToDAG.cpp
++++ b/llvm/lib/Target/RISCV/RISCVISelDAGToDAG.cpp
+@@ -1270,7 +1270,7 @@ void RISCVDAGToDAGISel::Select(SDNode *Node) {
+     default:
+       llvm_unreachable("Unexpected size");
+     case MVT::bf16:
+-      assert(Subtarget->hasStdExtZfbfmin());
++      assert(Subtarget->hasStdExtZfbfmin() || Subtarget->hasVendorXBDLRVV());
+       Opc = RISCV::FMV_H_X;
+       break;
+     case MVT::f16:
+@@ -2319,6 +2319,8 @@ void RISCVDAGToDAGISel::Select(SDNode *Node) {
+     switch (IntNo) {
+       // By default we do not custom select any intrinsic.
+     default:
++      if (selectBDLIntrinsic(Node))
++        return;
+       break;
+     case Intrinsic::riscv_vmsgeu:
+     case Intrinsic::riscv_vmsge: {
+@@ -2559,6 +2561,8 @@ void RISCVDAGToDAGISel::Select(SDNode *Node) {
+     switch (IntNo) {
+       // By default we do not custom select any intrinsic.
+     default:
++      if (selectBDLIntrinsic(Node))
++        return;
+       break;
+     case Intrinsic::riscv_vlseg2:
+     case Intrinsic::riscv_vlseg3:
+@@ -3110,6 +3114,10 @@ void RISCVDAGToDAGISel::Select(SDNode *Node) {
+       ReplaceNode(Node, NewNode);
+       return;
+     }
++    default:
++      if (selectBDLIntrinsic(Node))
++        return;
++      break;
+     }
+     break;
+   }
+@@ -5289,6 +5297,655 @@ bool RISCVDAGToDAGISel::doPeepholeNoRegPassThru() {
+   return MadeChange;
+ }
+ 
++static unsigned getBDLVectorLMULIdx(MVT VT, const RISCVSubtarget &ST) {
++  if (!VT.isVector())
++    report_fatal_error("BDL Custom-2 vector intrinsic requires a vector type");
++  if (VT.isScalableVector()) {
++    switch (RISCVTargetLowering::getLMUL(VT)) {
++    case RISCVVType::LMUL_F8:
++    case RISCVVType::LMUL_F4:
++    case RISCVVType::LMUL_F2:
++    case RISCVVType::LMUL_1:
++      return 0;
++    case RISCVVType::LMUL_2:
++      return 1;
++    case RISCVVType::LMUL_4:
++      return 2;
++    case RISCVVType::LMUL_8:
++      return 3;
++    case RISCVVType::LMUL_RESERVED:
++      break;
++    }
++    report_fatal_error("Unsupported scalable LMUL for BDL Custom-2 intrinsic");
++  }
++  unsigned Bits = VT.getFixedSizeInBits();
++  unsigned VLen = ST.getRealMinVLen();
++  if (VLen == 0)
++    VLen = 256;
++  if (Bits <= VLen)
++    return 0;
++  if (Bits <= 2 * VLen)
++    return 1;
++  if (Bits <= 4 * VLen)
++    return 2;
++  if (Bits <= 8 * VLen)
++    return 3;
++  report_fatal_error("Vector width exceeds LMUL=8 for BDL Custom-2 intrinsic");
++}
++
++SDValue RISCVDAGToDAGISel::materializeBDLNonZeroGPR(SDValue Val,
++                                                    const SDLoc &DL) {
++  MVT XLenVT = Subtarget->getXLenVT();
++  if (auto *CN = dyn_cast<ConstantSDNode>(Val)) {
++    if (CN->isZero()) {
++      return SDValue(
++          CurDAG->getMachineNode(RISCV::ADDI, DL, XLenVT,
++                                 CurDAG->getRegister(RISCV::X0, XLenVT),
++                                 CurDAG->getTargetConstant(0, DL, XLenVT)),
++          0);
++    }
++  } else if (auto *RN = dyn_cast<RegisterSDNode>(Val)) {
++    if (RN->getReg() == RISCV::X0) {
++      return SDValue(
++          CurDAG->getMachineNode(RISCV::ADDI, DL, XLenVT,
++                                 CurDAG->getRegister(RISCV::X0, XLenVT),
++                                 CurDAG->getTargetConstant(0, DL, XLenVT)),
++          0);
++    }
++  }
++  return Val;
++}
++
++bool RISCVDAGToDAGISel::selectBDLIntrinsic(SDNode *Node) {
++  SDLoc DL(Node);
++  MVT XLenVT = Subtarget->getXLenVT();
++  unsigned Opc = Node->getOpcode();
++
++  if (Opc == ISD::INTRINSIC_W_CHAIN) {
++    unsigned IntNo = Node->getConstantOperandVal(1);
++    if (IntNo == Intrinsic::riscv_bdl_dmac_csrr) {
++      if (!Subtarget->hasVendorXBDLDMA() || !Subtarget->is64Bit())
++        report_fatal_error("bdl.dmac.csrr requires RV64 +xbdldma");
++      uint64_t Id = Node->getConstantOperandVal(2);
++      if (Id > 0x12)
++        report_fatal_error("bdl.dmac.csrr CSR id out of range [0, 0x12]");
++      SDValue Ops[] = {CurDAG->getTargetConstant(Id, DL, XLenVT),
++                       Node->getOperand(0)};
++      ReplaceNode(Node, CurDAG->getMachineNode(RISCV::BDL_DMAC_CSRR, DL,
++                                               Node->getVTList(), Ops));
++      return true;
++    }
++    return false;
++  }
++
++  if (Opc == ISD::INTRINSIC_VOID) {
++    unsigned IntNo = Node->getConstantOperandVal(1);
++    SDValue Chain = Node->getOperand(0);
++
++    switch (IntNo) {
++    default:
++      return false;
++    case Intrinsic::riscv_bdl_dmac_csrw:
++    case Intrinsic::riscv_bdl_dmac_csrc: {
++      if (!Subtarget->hasVendorXBDLDMA() || !Subtarget->is64Bit())
++        report_fatal_error("bdl.dmac.{csrw,csrc} requires RV64 +xbdldma");
++      uint64_t Id = Node->getConstantOperandVal(2);
++      if (Id > 0x12)
++        report_fatal_error("bdl.dmac CSR id out of range [0, 0x12]");
++      SDValue Val = materializeBDLNonZeroGPR(Node->getOperand(3), DL);
++      unsigned MachineOpc = (IntNo == Intrinsic::riscv_bdl_dmac_csrw)
++                                ? RISCV::BDL_DMAC_CSRW
++                                : RISCV::BDL_DMAC_CSRC;
++      SDValue Ops[] = {CurDAG->getTargetConstant(Id, DL, XLenVT), Val, Chain};
++      ReplaceNode(
++          Node, CurDAG->getMachineNode(MachineOpc, DL, Node->getVTList(), Ops));
++      return true;
++    }
++    case Intrinsic::riscv_bdl_dma_event_wait: {
++      if (!Subtarget->hasVendorXBDLDMA() || !Subtarget->is64Bit())
++        report_fatal_error("bdl.dma.event.wait requires RV64 +xbdldma");
++      uint64_t Eid = Node->getConstantOperandVal(2);
++      if (Eid > 63)
++        report_fatal_error("bdl.dma.event.wait eid out of range [0, 63]");
++      SDValue Cnt = materializeBDLNonZeroGPR(Node->getOperand(3), DL);
++      SDValue Ops[] = {CurDAG->getTargetConstant(Eid, DL, XLenVT), Cnt, Chain};
++      ReplaceNode(Node, CurDAG->getMachineNode(RISCV::BDL_DMA_EVENT_WAIT, DL,
++                                               Node->getVTList(), Ops));
++      return true;
++    }
++    case Intrinsic::riscv_bdl_event_ctrl0_write: {
++      if (!Subtarget->hasVendorXBDLEvt() || !Subtarget->is64Bit())
++        report_fatal_error("bdl.event.ctrl0.w requires RV64 +xbdlevt");
++      uint64_t Eid = Node->getConstantOperandVal(2);
++      if (Eid > 63)
++        report_fatal_error("bdl.event.ctrl0.w eid out of range [0, 63]");
++      SDValue Mask = materializeBDLNonZeroGPR(Node->getOperand(3), DL);
++      SDValue Ops[] = {CurDAG->getTargetConstant(Eid, DL, XLenVT), Mask, Chain};
++      ReplaceNode(Node, CurDAG->getMachineNode(RISCV::BDL_EVENT_CTRL0_W, DL,
++                                               Node->getVTList(), Ops));
++      return true;
++    }
++    case Intrinsic::riscv_bdl_dma_launch_bundle: {
++      if (!Subtarget->hasVendorXBDLDMA() || !Subtarget->is64Bit())
++        report_fatal_error("bdl.dma.launch.bundle requires RV64 +xbdldma");
++      uint64_t ClearSticky = Node->getConstantOperandVal(2);
++      uint64_t EvtMode = Node->getConstantOperandVal(3);
++      uint64_t Eid = Node->getConstantOperandVal(4);
++      if (ClearSticky > 1 || EvtMode > 3 || Eid > 63)
++        report_fatal_error("Invalid bdl.dma.launch.bundle immediate arguments");
++      SDValue WaitShl2 = Node->getOperand(5);
++      SDValue W1CMask = Node->getOperand(6);
++      SDValue ExecPack = Node->getOperand(7);
++      if (ClearSticky)
++        W1CMask = materializeBDLNonZeroGPR(W1CMask, DL);
++      if (EvtMode == 2 || EvtMode == 3)
++        WaitShl2 = materializeBDLNonZeroGPR(WaitShl2, DL);
++
++      SDValue EidT = CurDAG->getTargetConstant(Eid, DL, XLenVT);
++      SmallVector<SDValue, 5> Ops;
++      unsigned PseudoOpc = 0;
++      if (EvtMode == 0 && !ClearSticky) {
++        PseudoOpc = RISCV::PseudoBDL_DMA_LAUNCH_RAW;
++        Ops = {ExecPack, Chain};
++      } else if (EvtMode == 0 && ClearSticky) {
++        PseudoOpc = RISCV::PseudoBDL_DMA_LAUNCH_CLR;
++        Ops = {W1CMask, ExecPack, Chain};
++      } else if (EvtMode == 1 && !ClearSticky) {
++        PseudoOpc = RISCV::PseudoBDL_DMA_LAUNCH_ARRIVE;
++        Ops = {EidT, ExecPack, Chain};
++      } else if (EvtMode == 1 && ClearSticky) {
++        PseudoOpc = RISCV::PseudoBDL_DMA_LAUNCH_CLR_ARRIVE;
++        Ops = {EidT, W1CMask, ExecPack, Chain};
++      } else if (EvtMode == 2 && !ClearSticky) {
++        PseudoOpc = RISCV::PseudoBDL_DMA_LAUNCH_WAIT;
++        Ops = {EidT, WaitShl2, ExecPack, Chain};
++      } else if (EvtMode == 2 && ClearSticky) {
++        PseudoOpc = RISCV::PseudoBDL_DMA_LAUNCH_CLR_WAIT;
++        Ops = {EidT, WaitShl2, W1CMask, ExecPack, Chain};
++      } else if (EvtMode == 3 && !ClearSticky) {
++        PseudoOpc = RISCV::PseudoBDL_DMA_LAUNCH_WAIT_CLEAR;
++        Ops = {EidT, WaitShl2, ExecPack, Chain};
++      } else {
++        PseudoOpc = RISCV::PseudoBDL_DMA_LAUNCH_CLR_WAIT_CLEAR;
++        Ops = {EidT, WaitShl2, W1CMask, ExecPack, Chain};
++      }
++      ReplaceNode(
++          Node, CurDAG->getMachineNode(PseudoOpc, DL, Node->getVTList(), Ops));
++      return true;
++    }
++    case Intrinsic::riscv_bdl_fence_i: {
++      if (!Subtarget->hasVendorXBDLRVV() || !Subtarget->is64Bit())
++        report_fatal_error("bdl.fence.i requires RV64 +xbdlrvv");
++      ReplaceNode(Node, CurDAG->getMachineNode(RISCV::FENCE_I, DL,
++                                               Node->getVTList(), {Chain}));
++      return true;
++    }
++    case Intrinsic::riscv_bdl_ebreak32: {
++      if (!Subtarget->hasVendorXBDLRVV() || !Subtarget->is64Bit())
++        report_fatal_error("bdl.ebreak32 requires RV64 +xbdlrvv");
++      ReplaceNode(Node, CurDAG->getMachineNode(RISCV::EBREAK, DL,
++                                               Node->getVTList(), {Chain}));
++      return true;
++    }
++    case Intrinsic::riscv_bdl_ztt_mls_st:
++    case Intrinsic::riscv_bdl_ztt_mlfactor_mx:
++    case Intrinsic::riscv_bdl_ztt_mlfactor_nv:
++    case Intrinsic::riscv_bdl_ztt_mlsparse:
++    case Intrinsic::riscv_bdl_ztt_mss_st:
++    case Intrinsic::riscv_bdl_ztt_mss_tst: {
++      if (!Subtarget->hasVendorXBDLZtt() || !Subtarget->is64Bit())
++        report_fatal_error("bdl.ztt memory intrinsic requires RV64 +xbdlztt");
++      uint64_t Mr5 = Node->getConstantOperandVal(2);
++      unsigned MachineOpc = 0;
++      bool ValidMr5 = false;
++      switch (IntNo) {
++      case Intrinsic::riscv_bdl_ztt_mls_st:
++        MachineOpc = RISCV::BDL_ZTT_MLS_ST;
++        ValidMr5 = (Mr5 <= 23);
++        break;
++      case Intrinsic::riscv_bdl_ztt_mss_st:
++        MachineOpc = RISCV::BDL_ZTT_MSS_ST;
++        ValidMr5 = (Mr5 <= 23);
++        break;
++      case Intrinsic::riscv_bdl_ztt_mss_tst:
++        MachineOpc = RISCV::BDL_ZTT_MSS_TST;
++        ValidMr5 = (Mr5 >= 8 && Mr5 <= 15);
++        break;
++      case Intrinsic::riscv_bdl_ztt_mlfactor_mx:
++        MachineOpc = RISCV::BDL_ZTT_MLFACTOR_MX;
++        ValidMr5 = (Mr5 <= 7) || (Mr5 >= 16 && Mr5 <= 23);
++        break;
++      case Intrinsic::riscv_bdl_ztt_mlfactor_nv:
++        MachineOpc = RISCV::BDL_ZTT_MLFACTOR_NV;
++        ValidMr5 = (Mr5 <= 7) || (Mr5 >= 16 && Mr5 <= 23);
++        break;
++      case Intrinsic::riscv_bdl_ztt_mlsparse:
++        MachineOpc = RISCV::BDL_ZTT_MLSPARSE;
++        ValidMr5 = (Mr5 >= 16 && Mr5 <= 23);
++        break;
++      default:
++        llvm_unreachable("Unexpected Ztt memory intrinsic");
++      }
++      if (!ValidMr5)
++        report_fatal_error(
++            "Invalid mr5 register slot for BDL Ztt memory intrinsic");
++      SDValue Ops[] = {CurDAG->getTargetConstant(Mr5, DL, XLenVT),
++                       Node->getOperand(3), Node->getOperand(4), Chain};
++      MachineSDNode *MemNode =
++          CurDAG->getMachineNode(MachineOpc, DL, Node->getVTList(), Ops);
++      if (auto *MemOp = dyn_cast<MemSDNode>(Node))
++        CurDAG->setNodeMemRefs(MemNode, {MemOp->getMemOperand()});
++      ReplaceNode(Node, MemNode);
++      return true;
++    }
++    }
++  }
++
++  if (Opc != ISD::INTRINSIC_WO_CHAIN)
++    return false;
++
++  unsigned IntNo = Node->getConstantOperandVal(0);
++  switch (IntNo) {
++  default:
++    return false;
++
++  case Intrinsic::riscv_bdl_vsfu:
++  case Intrinsic::riscv_bdl_vsfu_mask: {
++    if (!Subtarget->hasVendorXBDLRVV() || !Subtarget->is64Bit())
++      report_fatal_error("bdl.vsfu requires RV64 +xbdlrvv");
++    bool IsMasked = (IntNo == Intrinsic::riscv_bdl_vsfu_mask);
++    uint64_t Fn = Node->getConstantOperandVal(1);
++    if (Fn > 7)
++      report_fatal_error("bdl.vsfu function index out of range [0, 7]");
++    MVT ResVT = Node->getSimpleValueType(0);
++    if (ResVT.getVectorElementType() != MVT::f32)
++      report_fatal_error("bdl.vsfu requires f32 vector elements (SEW=32)");
++    unsigned LIdx = getBDLVectorLMULIdx(ResVT, *Subtarget);
++
++    static constexpr unsigned SfuOpc[8][4][2] = {
++        {{RISCV::PseudoBDL_VSFU_EXP2_M1, RISCV::PseudoBDL_VSFU_EXP2_M1_MASK},
++         {RISCV::PseudoBDL_VSFU_EXP2_M2, RISCV::PseudoBDL_VSFU_EXP2_M2_MASK},
++         {RISCV::PseudoBDL_VSFU_EXP2_M4, RISCV::PseudoBDL_VSFU_EXP2_M4_MASK},
++         {RISCV::PseudoBDL_VSFU_EXP2_M8, RISCV::PseudoBDL_VSFU_EXP2_M8_MASK}},
++        {{RISCV::PseudoBDL_VSFU_LOG2_M1, RISCV::PseudoBDL_VSFU_LOG2_M1_MASK},
++         {RISCV::PseudoBDL_VSFU_LOG2_M2, RISCV::PseudoBDL_VSFU_LOG2_M2_MASK},
++         {RISCV::PseudoBDL_VSFU_LOG2_M4, RISCV::PseudoBDL_VSFU_LOG2_M4_MASK},
++         {RISCV::PseudoBDL_VSFU_LOG2_M8, RISCV::PseudoBDL_VSFU_LOG2_M8_MASK}},
++        {{RISCV::PseudoBDL_VSFU_RCP_M1, RISCV::PseudoBDL_VSFU_RCP_M1_MASK},
++         {RISCV::PseudoBDL_VSFU_RCP_M2, RISCV::PseudoBDL_VSFU_RCP_M2_MASK},
++         {RISCV::PseudoBDL_VSFU_RCP_M4, RISCV::PseudoBDL_VSFU_RCP_M4_MASK},
++         {RISCV::PseudoBDL_VSFU_RCP_M8, RISCV::PseudoBDL_VSFU_RCP_M8_MASK}},
++        {{RISCV::PseudoBDL_VSFU_SIGMOID_M1,
++          RISCV::PseudoBDL_VSFU_SIGMOID_M1_MASK},
++         {RISCV::PseudoBDL_VSFU_SIGMOID_M2,
++          RISCV::PseudoBDL_VSFU_SIGMOID_M2_MASK},
++         {RISCV::PseudoBDL_VSFU_SIGMOID_M4,
++          RISCV::PseudoBDL_VSFU_SIGMOID_M4_MASK},
++         {RISCV::PseudoBDL_VSFU_SIGMOID_M8,
++          RISCV::PseudoBDL_VSFU_SIGMOID_M8_MASK}},
++        {{RISCV::PseudoBDL_VSFU_RSQRT_M1, RISCV::PseudoBDL_VSFU_RSQRT_M1_MASK},
++         {RISCV::PseudoBDL_VSFU_RSQRT_M2, RISCV::PseudoBDL_VSFU_RSQRT_M2_MASK},
++         {RISCV::PseudoBDL_VSFU_RSQRT_M4, RISCV::PseudoBDL_VSFU_RSQRT_M4_MASK},
++         {RISCV::PseudoBDL_VSFU_RSQRT_M8, RISCV::PseudoBDL_VSFU_RSQRT_M8_MASK}},
++        {{RISCV::PseudoBDL_VSFU_SIN_M1, RISCV::PseudoBDL_VSFU_SIN_M1_MASK},
++         {RISCV::PseudoBDL_VSFU_SIN_M2, RISCV::PseudoBDL_VSFU_SIN_M2_MASK},
++         {RISCV::PseudoBDL_VSFU_SIN_M4, RISCV::PseudoBDL_VSFU_SIN_M4_MASK},
++         {RISCV::PseudoBDL_VSFU_SIN_M8, RISCV::PseudoBDL_VSFU_SIN_M8_MASK}},
++        {{RISCV::PseudoBDL_VSFU_COS_M1, RISCV::PseudoBDL_VSFU_COS_M1_MASK},
++         {RISCV::PseudoBDL_VSFU_COS_M2, RISCV::PseudoBDL_VSFU_COS_M2_MASK},
++         {RISCV::PseudoBDL_VSFU_COS_M4, RISCV::PseudoBDL_VSFU_COS_M4_MASK},
++         {RISCV::PseudoBDL_VSFU_COS_M8, RISCV::PseudoBDL_VSFU_COS_M8_MASK}},
++        {{RISCV::PseudoBDL_VSFU_TANH_M1, RISCV::PseudoBDL_VSFU_TANH_M1_MASK},
++         {RISCV::PseudoBDL_VSFU_TANH_M2, RISCV::PseudoBDL_VSFU_TANH_M2_MASK},
++         {RISCV::PseudoBDL_VSFU_TANH_M4, RISCV::PseudoBDL_VSFU_TANH_M4_MASK},
++         {RISCV::PseudoBDL_VSFU_TANH_M8, RISCV::PseudoBDL_VSFU_TANH_M8_MASK}},
++    };
++
++    SDValue Passthru =
++        IsMasked ? Node->getOperand(2)
++                 : SDValue(CurDAG->getMachineNode(TargetOpcode::IMPLICIT_DEF,
++                                                  DL, ResVT),
++                           0);
++    SDValue Src = Node->getOperand(IsMasked ? 3 : 2);
++    SDValue VL;
++    selectVLOp(Node->getOperand(IsMasked ? 5 : 3), VL);
++    SDValue SEW = CurDAG->getTargetConstant(5, DL, XLenVT);
++    SDValue Policy = CurDAG->getTargetConstant(
++        IsMasked ? RISCVVType::TAIL_AGNOSTIC
++                 : (RISCVVType::TAIL_AGNOSTIC | RISCVVType::MASK_AGNOSTIC),
++        DL, XLenVT);
++
++    SmallVector<SDValue, 6> Ops = {Passthru, Src};
++    if (IsMasked)
++      Ops.push_back(Node->getOperand(4));
++    Ops.append({VL, SEW, Policy});
++
++    ReplaceNode(Node, CurDAG->getMachineNode(SfuOpc[Fn][LIdx][IsMasked ? 1 : 0],
++                                             DL, ResVT, Ops));
++    return true;
++  }
++
++  case Intrinsic::riscv_bdl_vcvt_fp8:
++  case Intrinsic::riscv_bdl_vcvt_fp8_mask: {
++    if (!Subtarget->hasVendorXBDLRVV() || !Subtarget->is64Bit())
++      report_fatal_error("bdl.vcvt.fp8 requires RV64 +xbdlrvv");
++    bool IsMasked = (IntNo == Intrinsic::riscv_bdl_vcvt_fp8_mask);
++    uint64_t Fmt = Node->getConstantOperandVal(1);
++    if (Fmt > 1)
++      report_fatal_error("bdl.vcvt.fp8 format out of range [0, 1]");
++    MVT ResVT = Node->getSimpleValueType(0);
++    SDValue Src = Node->getOperand(IsMasked ? 3 : 2);
++    MVT SrcVT = Src.getSimpleValueType();
++    MVT SrcElt = SrcVT.getVectorElementType();
++    if (SrcElt != MVT::f16 && SrcElt != MVT::bf16)
++      report_fatal_error("bdl.vcvt.fp8 requires f16 or bf16 source elements");
++    unsigned IsAlt = (SrcElt == MVT::bf16) ? 1 : 0;
++    unsigned LIdx = getBDLVectorLMULIdx(SrcVT, *Subtarget);
++
++    static constexpr unsigned CvtFp8Opc[2][2][4][2] = {
++        {{{RISCV::PseudoBDL_VCVT_FP8E4M3_M1,
++           RISCV::PseudoBDL_VCVT_FP8E4M3_M1_MASK},
++          {RISCV::PseudoBDL_VCVT_FP8E4M3_M2,
++           RISCV::PseudoBDL_VCVT_FP8E4M3_M2_MASK},
++          {RISCV::PseudoBDL_VCVT_FP8E4M3_M4,
++           RISCV::PseudoBDL_VCVT_FP8E4M3_M4_MASK},
++          {RISCV::PseudoBDL_VCVT_FP8E4M3_M8,
++           RISCV::PseudoBDL_VCVT_FP8E4M3_M8_MASK}},
++         {{RISCV::PseudoBDL_VCVT_FP8E4M3_ALT_M1,
++           RISCV::PseudoBDL_VCVT_FP8E4M3_ALT_M1_MASK},
++          {RISCV::PseudoBDL_VCVT_FP8E4M3_ALT_M2,
++           RISCV::PseudoBDL_VCVT_FP8E4M3_ALT_M2_MASK},
++          {RISCV::PseudoBDL_VCVT_FP8E4M3_ALT_M4,
++           RISCV::PseudoBDL_VCVT_FP8E4M3_ALT_M4_MASK},
++          {RISCV::PseudoBDL_VCVT_FP8E4M3_ALT_M8,
++           RISCV::PseudoBDL_VCVT_FP8E4M3_ALT_M8_MASK}}},
++        {{{RISCV::PseudoBDL_VCVT_FP8E5M2_M1,
++           RISCV::PseudoBDL_VCVT_FP8E5M2_M1_MASK},
++          {RISCV::PseudoBDL_VCVT_FP8E5M2_M2,
++           RISCV::PseudoBDL_VCVT_FP8E5M2_M2_MASK},
++          {RISCV::PseudoBDL_VCVT_FP8E5M2_M4,
++           RISCV::PseudoBDL_VCVT_FP8E5M2_M4_MASK},
++          {RISCV::PseudoBDL_VCVT_FP8E5M2_M8,
++           RISCV::PseudoBDL_VCVT_FP8E5M2_M8_MASK}},
++         {{RISCV::PseudoBDL_VCVT_FP8E5M2_ALT_M1,
++           RISCV::PseudoBDL_VCVT_FP8E5M2_ALT_M1_MASK},
++          {RISCV::PseudoBDL_VCVT_FP8E5M2_ALT_M2,
++           RISCV::PseudoBDL_VCVT_FP8E5M2_ALT_M2_MASK},
++          {RISCV::PseudoBDL_VCVT_FP8E5M2_ALT_M4,
++           RISCV::PseudoBDL_VCVT_FP8E5M2_ALT_M4_MASK},
++          {RISCV::PseudoBDL_VCVT_FP8E5M2_ALT_M8,
++           RISCV::PseudoBDL_VCVT_FP8E5M2_ALT_M8_MASK}}},
++    };
++
++    SDValue Passthru =
++        IsMasked ? Node->getOperand(2)
++                 : SDValue(CurDAG->getMachineNode(TargetOpcode::IMPLICIT_DEF,
++                                                  DL, ResVT),
++                           0);
++    SDValue VL;
++    selectVLOp(Node->getOperand(IsMasked ? 5 : 3), VL);
++    SDValue SEW = CurDAG->getTargetConstant(4, DL, XLenVT);
++    SDValue Policy = CurDAG->getTargetConstant(
++        IsMasked ? RISCVVType::TAIL_AGNOSTIC
++                 : (RISCVVType::TAIL_AGNOSTIC | RISCVVType::MASK_AGNOSTIC),
++        DL, XLenVT);
++
++    SmallVector<SDValue, 6> Ops = {Passthru, Src};
++    if (IsMasked)
++      Ops.push_back(Node->getOperand(4));
++    Ops.append({VL, SEW, Policy});
++
++    ReplaceNode(
++        Node,
++        CurDAG->getMachineNode(CvtFp8Opc[Fmt][IsAlt][LIdx][IsMasked ? 1 : 0],
++                               DL, ResVT, Ops));
++    return true;
++  }
++
++  case Intrinsic::riscv_bdl_vcvtm_scale:
++  case Intrinsic::riscv_bdl_vcvtm_scale_mask: {
++    if (!Subtarget->hasVendorXBDLRVV() || !Subtarget->is64Bit())
++      report_fatal_error("bdl.vcvtm.scale requires RV64 +xbdlrvv");
++    bool IsMasked = (IntNo == Intrinsic::riscv_bdl_vcvtm_scale_mask);
++    uint64_t Fmt = Node->getConstantOperandVal(1);
++    if (Fmt > 2)
++      report_fatal_error("bdl.vcvtm.scale mx_fmt out of range [0, 2]");
++    MVT ResVT = Node->getSimpleValueType(0);
++    SDValue Src = Node->getOperand(IsMasked ? 3 : 2);
++    MVT SrcVT = Src.getSimpleValueType();
++    MVT SrcElt = SrcVT.getVectorElementType();
++    if (SrcElt != MVT::f16 && SrcElt != MVT::bf16)
++      report_fatal_error("bdl.vcvtm.scale requires f16 or bf16 source");
++    if (getBDLVectorLMULIdx(SrcVT, *Subtarget) != 0)
++      report_fatal_error("bdl.vcvtm.scale requires LMUL=1 source vector");
++
++    // Fail-closed: strictly require compile-time proven 1 <= vl <= 8.
++    SDValue VLArg = Node->getOperand(IsMasked ? 5 : 3);
++    auto *ConstVL = dyn_cast<ConstantSDNode>(VLArg);
++    if (!ConstVL || ConstVL->getZExtValue() < 1 || ConstVL->getZExtValue() > 8)
++      report_fatal_error(
++          "bdl.vcvtm.scale requires compile-time proven 1 <= vl <= 8");
++
++    unsigned IsAlt = (SrcElt == MVT::bf16) ? 1 : 0;
++    static constexpr unsigned CvtScaleOpc[3][2][2] = {
++        {{RISCV::PseudoBDL_VCVTM_SCALE_FP4_M1,
++          RISCV::PseudoBDL_VCVTM_SCALE_FP4_M1_MASK},
++         {RISCV::PseudoBDL_VCVTM_SCALE_FP4_ALT_M1,
++          RISCV::PseudoBDL_VCVTM_SCALE_FP4_ALT_M1_MASK}},
++        {{RISCV::PseudoBDL_VCVTM_SCALE_E4M3_M1,
++          RISCV::PseudoBDL_VCVTM_SCALE_E4M3_M1_MASK},
++         {RISCV::PseudoBDL_VCVTM_SCALE_E4M3_ALT_M1,
++          RISCV::PseudoBDL_VCVTM_SCALE_E4M3_ALT_M1_MASK}},
++        {{RISCV::PseudoBDL_VCVTM_SCALE_E5M2_M1,
++          RISCV::PseudoBDL_VCVTM_SCALE_E5M2_M1_MASK},
++         {RISCV::PseudoBDL_VCVTM_SCALE_E5M2_ALT_M1,
++          RISCV::PseudoBDL_VCVTM_SCALE_E5M2_ALT_M1_MASK}},
++    };
++
++    SDValue Passthru =
++        IsMasked ? Node->getOperand(2)
++                 : SDValue(CurDAG->getMachineNode(TargetOpcode::IMPLICIT_DEF,
++                                                  DL, ResVT),
++                           0);
++    SDValue VL;
++    selectVLOp(VLArg, VL);
++    SDValue SEW = CurDAG->getTargetConstant(4, DL, XLenVT);
++    SDValue Policy = CurDAG->getTargetConstant(
++        IsMasked ? RISCVVType::TAIL_AGNOSTIC
++                 : (RISCVVType::TAIL_AGNOSTIC | RISCVVType::MASK_AGNOSTIC),
++        DL, XLenVT);
++
++    SmallVector<SDValue, 6> Ops = {Passthru, Src};
++    if (IsMasked)
++      Ops.push_back(Node->getOperand(4));
++    Ops.append({VL, SEW, Policy});
++
++    ReplaceNode(
++        Node,
++        CurDAG->getMachineNode(CvtScaleOpc[Fmt][IsAlt][IsMasked ? 1 : 0], DL,
++                               ResVT, Ops));
++    return true;
++  }
++
++  case Intrinsic::riscv_bdl_vcvtm_quant:
++  case Intrinsic::riscv_bdl_vcvtm_quant_mask: {
++    if (!Subtarget->hasVendorXBDLRVV() || !Subtarget->is64Bit())
++      report_fatal_error("bdl.vcvtm.quant requires RV64 +xbdlrvv");
++    bool IsMasked = (IntNo == Intrinsic::riscv_bdl_vcvtm_quant_mask);
++    uint64_t Fmt = Node->getConstantOperandVal(1);
++    if (Fmt > 2)
++      report_fatal_error("bdl.vcvtm.quant format out of range [0, 2]");
++    MVT ResVT = Node->getSimpleValueType(0);
++    SDValue Src = Node->getOperand(IsMasked ? 3 : 2);
++    SDValue Scale = Node->getOperand(IsMasked ? 4 : 3);
++    MVT SrcVT = Src.getSimpleValueType();
++    MVT SrcElt = SrcVT.getVectorElementType();
++    if (SrcElt != MVT::f16 && SrcElt != MVT::bf16)
++      report_fatal_error("bdl.vcvtm.quant requires f16 or bf16 source");
++    unsigned IsAlt = (SrcElt == MVT::bf16) ? 1 : 0;
++    unsigned LIdx = getBDLVectorLMULIdx(SrcVT, *Subtarget);
++
++    static constexpr unsigned CvtQuantOpc[3][2][4][2] = {
++        {{{RISCV::PseudoBDL_VCVTM_QUANT_FP4_M1,
++           RISCV::PseudoBDL_VCVTM_QUANT_FP4_M1_MASK},
++          {RISCV::PseudoBDL_VCVTM_QUANT_FP4_M2,
++           RISCV::PseudoBDL_VCVTM_QUANT_FP4_M2_MASK},
++          {RISCV::PseudoBDL_VCVTM_QUANT_FP4_M4,
++           RISCV::PseudoBDL_VCVTM_QUANT_FP4_M4_MASK},
++          {RISCV::PseudoBDL_VCVTM_QUANT_FP4_M8,
++           RISCV::PseudoBDL_VCVTM_QUANT_FP4_M8_MASK}},
++         {{RISCV::PseudoBDL_VCVTM_QUANT_FP4_ALT_M1,
++           RISCV::PseudoBDL_VCVTM_QUANT_FP4_ALT_M1_MASK},
++          {RISCV::PseudoBDL_VCVTM_QUANT_FP4_ALT_M2,
++           RISCV::PseudoBDL_VCVTM_QUANT_FP4_ALT_M2_MASK},
++          {RISCV::PseudoBDL_VCVTM_QUANT_FP4_ALT_M4,
++           RISCV::PseudoBDL_VCVTM_QUANT_FP4_ALT_M4_MASK},
++          {RISCV::PseudoBDL_VCVTM_QUANT_FP4_ALT_M8,
++           RISCV::PseudoBDL_VCVTM_QUANT_FP4_ALT_M8_MASK}}},
++        {{{RISCV::PseudoBDL_VCVTM_QUANT_E4M3_M1,
++           RISCV::PseudoBDL_VCVTM_QUANT_E4M3_M1_MASK},
++          {RISCV::PseudoBDL_VCVTM_QUANT_E4M3_M2,
++           RISCV::PseudoBDL_VCVTM_QUANT_E4M3_M2_MASK},
++          {RISCV::PseudoBDL_VCVTM_QUANT_E4M3_M4,
++           RISCV::PseudoBDL_VCVTM_QUANT_E4M3_M4_MASK},
++          {RISCV::PseudoBDL_VCVTM_QUANT_E4M3_M8,
++           RISCV::PseudoBDL_VCVTM_QUANT_E4M3_M8_MASK}},
++         {{RISCV::PseudoBDL_VCVTM_QUANT_E4M3_ALT_M1,
++           RISCV::PseudoBDL_VCVTM_QUANT_E4M3_ALT_M1_MASK},
++          {RISCV::PseudoBDL_VCVTM_QUANT_E4M3_ALT_M2,
++           RISCV::PseudoBDL_VCVTM_QUANT_E4M3_ALT_M2_MASK},
++          {RISCV::PseudoBDL_VCVTM_QUANT_E4M3_ALT_M4,
++           RISCV::PseudoBDL_VCVTM_QUANT_E4M3_ALT_M4_MASK},
++          {RISCV::PseudoBDL_VCVTM_QUANT_E4M3_ALT_M8,
++           RISCV::PseudoBDL_VCVTM_QUANT_E4M3_ALT_M8_MASK}}},
++        {{{RISCV::PseudoBDL_VCVTM_QUANT_E5M2_M1,
++           RISCV::PseudoBDL_VCVTM_QUANT_E5M2_M1_MASK},
++          {RISCV::PseudoBDL_VCVTM_QUANT_E5M2_M2,
++           RISCV::PseudoBDL_VCVTM_QUANT_E5M2_M2_MASK},
++          {RISCV::PseudoBDL_VCVTM_QUANT_E5M2_M4,
++           RISCV::PseudoBDL_VCVTM_QUANT_E5M2_M4_MASK},
++          {RISCV::PseudoBDL_VCVTM_QUANT_E5M2_M8,
++           RISCV::PseudoBDL_VCVTM_QUANT_E5M2_M8_MASK}},
++         {{RISCV::PseudoBDL_VCVTM_QUANT_E5M2_ALT_M1,
++           RISCV::PseudoBDL_VCVTM_QUANT_E5M2_ALT_M1_MASK},
++          {RISCV::PseudoBDL_VCVTM_QUANT_E5M2_ALT_M2,
++           RISCV::PseudoBDL_VCVTM_QUANT_E5M2_ALT_M2_MASK},
++          {RISCV::PseudoBDL_VCVTM_QUANT_E5M2_ALT_M4,
++           RISCV::PseudoBDL_VCVTM_QUANT_E5M2_ALT_M4_MASK},
++          {RISCV::PseudoBDL_VCVTM_QUANT_E5M2_ALT_M8,
++           RISCV::PseudoBDL_VCVTM_QUANT_E5M2_ALT_M8_MASK}}},
++    };
++
++    SDValue Passthru =
++        IsMasked ? Node->getOperand(2)
++                 : SDValue(CurDAG->getMachineNode(TargetOpcode::IMPLICIT_DEF,
++                                                  DL, ResVT),
++                           0);
++    SDValue VL;
++    selectVLOp(Node->getOperand(IsMasked ? 6 : 4), VL);
++    SDValue SEW = CurDAG->getTargetConstant(4, DL, XLenVT);
++    SDValue Policy = CurDAG->getTargetConstant(
++        IsMasked ? RISCVVType::TAIL_AGNOSTIC
++                 : (RISCVVType::TAIL_AGNOSTIC | RISCVVType::MASK_AGNOSTIC),
++        DL, XLenVT);
++
++    SmallVector<SDValue, 7> Ops = {Passthru, Src, Scale};
++    if (IsMasked)
++      Ops.push_back(Node->getOperand(5));
++    Ops.append({VL, SEW, Policy});
++
++    ReplaceNode(
++        Node,
++        CurDAG->getMachineNode(CvtQuantOpc[Fmt][IsAlt][LIdx][IsMasked ? 1 : 0],
++                               DL, ResVT, Ops));
++    return true;
++  }
++
++  case Intrinsic::riscv_bdl_vcvtn_fp4:
++  case Intrinsic::riscv_bdl_vcvtn_fp4_mask: {
++    if (!Subtarget->hasVendorXBDLRVV() || !Subtarget->is64Bit())
++      report_fatal_error("bdl.vcvtn.fp4 requires RV64 +xbdlrvv");
++    bool IsMasked = (IntNo == Intrinsic::riscv_bdl_vcvtn_fp4_mask);
++    MVT ResVT = Node->getSimpleValueType(0);
++    SDValue Src = Node->getOperand(IsMasked ? 2 : 1);
++    SDValue Scale = Node->getOperand(IsMasked ? 3 : 2);
++    MVT SrcVT = Src.getSimpleValueType();
++    MVT SrcElt = SrcVT.getVectorElementType();
++    if (SrcElt != MVT::f16 && SrcElt != MVT::bf16)
++      report_fatal_error("bdl.vcvtn.fp4 requires f16 or bf16 source");
++    unsigned IsAlt = (SrcElt == MVT::bf16) ? 1 : 0;
++    unsigned LIdx = getBDLVectorLMULIdx(SrcVT, *Subtarget);
++
++    static constexpr unsigned CvtNFp4Opc[2][4][2] = {
++        {{RISCV::PseudoBDL_VCVTN_FP4_M1, RISCV::PseudoBDL_VCVTN_FP4_M1_MASK},
++         {RISCV::PseudoBDL_VCVTN_FP4_M2, RISCV::PseudoBDL_VCVTN_FP4_M2_MASK},
++         {RISCV::PseudoBDL_VCVTN_FP4_M4, RISCV::PseudoBDL_VCVTN_FP4_M4_MASK},
++         {RISCV::PseudoBDL_VCVTN_FP4_M8, RISCV::PseudoBDL_VCVTN_FP4_M8_MASK}},
++        {{RISCV::PseudoBDL_VCVTN_FP4_ALT_M1,
++          RISCV::PseudoBDL_VCVTN_FP4_ALT_M1_MASK},
++         {RISCV::PseudoBDL_VCVTN_FP4_ALT_M2,
++          RISCV::PseudoBDL_VCVTN_FP4_ALT_M2_MASK},
++         {RISCV::PseudoBDL_VCVTN_FP4_ALT_M4,
++          RISCV::PseudoBDL_VCVTN_FP4_ALT_M4_MASK},
++         {RISCV::PseudoBDL_VCVTN_FP4_ALT_M8,
++          RISCV::PseudoBDL_VCVTN_FP4_ALT_M8_MASK}},
++    };
++
++    SDValue Passthru =
++        IsMasked ? Node->getOperand(1)
++                 : SDValue(CurDAG->getMachineNode(TargetOpcode::IMPLICIT_DEF,
++                                                  DL, ResVT),
++                           0);
++    SDValue VL;
++    selectVLOp(Node->getOperand(IsMasked ? 5 : 3), VL);
++    SDValue SEW = CurDAG->getTargetConstant(4, DL, XLenVT);
++    SDValue Policy = CurDAG->getTargetConstant(
++        IsMasked ? RISCVVType::TAIL_AGNOSTIC
++                 : (RISCVVType::TAIL_AGNOSTIC | RISCVVType::MASK_AGNOSTIC),
++        DL, XLenVT);
++
++    SmallVector<SDValue, 7> Ops = {Passthru, Src, Scale};
++    if (IsMasked)
++      Ops.push_back(Node->getOperand(4));
++    Ops.append({VL, SEW, Policy});
++
++    ReplaceNode(
++        Node, CurDAG->getMachineNode(CvtNFp4Opc[IsAlt][LIdx][IsMasked ? 1 : 0],
++                                     DL, ResVT, Ops));
++    return true;
++  }
++
++  case Intrinsic::riscv_bdl_vtredmv: {
++    if (!Subtarget->hasVendorXBDLRVV() || !Subtarget->is64Bit())
++      report_fatal_error("bdl.vtredmv requires RV64 +xbdlrvv");
++    MVT DstVT = Node->getSimpleValueType(0);
++    SDValue Src = Node->getOperand(1);
++    MVT SrcVT = Src.getSimpleValueType();
++    if (getBDLVectorLMULIdx(SrcVT, *Subtarget) != 0)
++      report_fatal_error("bdl.vtredmv requires LMUL=1 source vector");
++    unsigned DstLIdx = getBDLVectorLMULIdx(DstVT, *Subtarget);
++    unsigned EltBits = DstVT.getScalarSizeInBits();
++    if (EltBits != 8 && EltBits != 16 && EltBits != 32)
++      report_fatal_error("bdl.vtredmv requires SEW in {8, 16, 32}");
++    unsigned Log2SEW = Log2_32(EltBits);
++
++    static constexpr unsigned TredmvOpc[4] = {
++        RISCV::PseudoBDL_VTREDMV_M1, RISCV::PseudoBDL_VTREDMV_M2,
++        RISCV::PseudoBDL_VTREDMV_M4, RISCV::PseudoBDL_VTREDMV_M8};
++
++    SDValue Passthru = SDValue(
++        CurDAG->getMachineNode(TargetOpcode::IMPLICIT_DEF, DL, DstVT), 0);
++    SDValue VL;
++    selectVLOp(Node->getOperand(2), VL);
++    SDValue SEW = CurDAG->getTargetConstant(Log2SEW, DL, XLenVT);
++    SDValue Policy = CurDAG->getTargetConstant(
++        RISCVVType::TAIL_AGNOSTIC | RISCVVType::MASK_AGNOSTIC, DL, XLenVT);
++    SDValue Ops[] = {Passthru, Src, VL, SEW, Policy};
++    ReplaceNode(Node, CurDAG->getMachineNode(TredmvOpc[DstLIdx], DL, DstVT, Ops));
++    return true;
++  }
++  }
++}
+ 
+ // This pass converts a legalized DAG into a RISCV-specific DAG, ready
+ // for instruction scheduling.
+diff --git a/llvm/lib/Target/RISCV/RISCVISelDAGToDAG.h b/llvm/lib/Target/RISCV/RISCVISelDAGToDAG.h
+index 7ee67ae085e2..ce20adfeab36 100644
+--- a/llvm/lib/Target/RISCV/RISCVISelDAGToDAG.h
++++ b/llvm/lib/Target/RISCV/RISCVISelDAGToDAG.h
+@@ -200,6 +200,8 @@ public:
+   void selectXSfmmVSET(SDNode *Node);
+ 
+   void selectSF_VC_X_SE(SDNode *Node);
++  SDValue materializeBDLNonZeroGPR(SDValue Val, const SDLoc &DL);
++  bool selectBDLIntrinsic(SDNode *Node);
+ 
+   // Return the RISC-V condition code that matches the given DAG integer
+   // condition code. The CondCode must be one of those supported by the RISC-V
+diff --git a/llvm/lib/Target/RISCV/RISCVISelLowering.cpp b/llvm/lib/Target/RISCV/RISCVISelLowering.cpp
+index 01a0598c339f..afa03ae732ac 100644
+--- a/llvm/lib/Target/RISCV/RISCVISelLowering.cpp
++++ b/llvm/lib/Target/RISCV/RISCVISelLowering.cpp
+@@ -88,7 +88,8 @@ RISCVTargetLowering::RISCVTargetLowering(const TargetMachine &TM,
+ 
+   if (Subtarget.hasStdExtZfhmin())
+     addRegisterClass(MVT::f16, &RISCV::FPR16RegClass);
+-  if (Subtarget.hasStdExtZfbfmin() || Subtarget.hasVendorXAndesBFHCvt())
++  if (Subtarget.hasStdExtZfbfmin() || Subtarget.hasVendorXAndesBFHCvt() ||
++      Subtarget.hasVendorXBDLRVV())
+     addRegisterClass(MVT::bf16, &RISCV::FPR16RegClass);
+   if (Subtarget.hasStdExtF())
+     addRegisterClass(MVT::f32, &RISCV::FPR32RegClass);
+@@ -676,7 +677,7 @@ RISCVTargetLowering::RISCVTargetLowering(const TargetMachine &TM,
+         {MVT::v2i8, MVT::v4i8, MVT::v2i16, MVT::v4i16, MVT::v2i32}, Legal);
+   }
+ 
+-  if (Subtarget.hasStdExtZfbfmin()) {
++  if (Subtarget.hasStdExtZfbfmin() || Subtarget.hasVendorXBDLRVV()) {
+     setOperationAction({ISD::UNDEF, ISD::POISON}, MVT::bf16, Expand);
+     setOperationAction(ISD::BITCAST, MVT::i16, Custom);
+     setOperationAction(ISD::ConstantFP, MVT::bf16, Expand);
+@@ -690,6 +691,8 @@ RISCVTargetLowering::RISCVTargetLowering(const TargetMachine &TM,
+     setOperationAction(ISD::FCOPYSIGN, MVT::bf16, Custom);
+     setOperationAction({ISD::FP_TO_SINT, ISD::FP_TO_UINT}, XLenVT, Custom);
+     setOperationAction({ISD::SINT_TO_FP, ISD::UINT_TO_FP}, XLenVT, Custom);
++    if (Subtarget.hasVendorXBDLRVV() && !Subtarget.hasStdExtZfbfmin())
++      setOperationAction(ISD::FP_ROUND, MVT::bf16, Custom);
+   }
+ 
+   if (Subtarget.hasStdExtZfhminOrZhinxmin()) {
+@@ -1816,7 +1819,7 @@ RISCVTargetLowering::RISCVTargetLowering(const TargetMachine &TM,
+           setOperationAction({ISD::LROUND, ISD::LLROUND}, VT, Custom);
+           if (Subtarget.hasStdExtZvfofp8min())
+             setOperationAction(ISD::CONVERT_FROM_ARBITRARY_FP, VT, Custom);
+-          if (Subtarget.hasStdExtZfbfmin()) {
++          if (Subtarget.hasStdExtZfbfmin() || Subtarget.hasVendorXBDLRVV()) {
+             setOperationAction(ISD::BUILD_VECTOR, VT, Custom);
+           } else {
+             // We need to custom legalize bf16 build vectors if Zfbfmin isn't
+@@ -1892,7 +1895,7 @@ RISCVTargetLowering::RISCVTargetLowering(const TargetMachine &TM,
+         setOperationAction(ISD::BITCAST, MVT::i64, Custom);
+       if (Subtarget.hasStdExtZfhminOrZhinxmin())
+         setOperationAction(ISD::BITCAST, MVT::f16, Custom);
+-      if (Subtarget.hasStdExtZfbfmin())
++      if (Subtarget.hasStdExtZfbfmin() || Subtarget.hasVendorXBDLRVV())
+         setOperationAction(ISD::BITCAST, MVT::bf16, Custom);
+       if (Subtarget.hasStdExtFOrZfinx())
+         setOperationAction(ISD::BITCAST, MVT::f32, Custom);
+@@ -2868,7 +2871,7 @@ RISCVTargetLowering::getFPImmAction(const APFloat &Imm, EVT VT,
+   else if (VT == MVT::f64)
+     IsLegalVT = Subtarget.hasStdExtDOrZdinx();
+   else if (VT == MVT::bf16)
+-    IsLegalVT = Subtarget.hasStdExtZfbfmin();
++    IsLegalVT = Subtarget.hasStdExtZfbfmin() || Subtarget.hasVendorXBDLRVV();
+ 
+   if (!IsLegalVT)
+     return FPImmAction::ConstantPool;
+@@ -8771,6 +8774,46 @@ SDValue RISCVTargetLowering::LowerOperation(SDValue Op,
+     return lowerFMAXIMUM_FMINIMUM(Op, DAG, Subtarget);
+   case ISD::FP_EXTEND:
+   case ISD::FP_ROUND:
++    if (Op.getOpcode() == ISD::FP_ROUND && Op.getSimpleValueType() == MVT::bf16 &&
++        Subtarget.hasVendorXBDLRVV() && !Subtarget.hasStdExtZfbfmin()) {
++      SDLoc DL(Op);
++      MVT XLenVT = Subtarget.getXLenVT();
++      SDValue Src = Op.getOperand(0);
++      if (Src.getSimpleValueType() == MVT::f64)
++        Src = DAG.getNode(ISD::FP_ROUND, DL, MVT::f32, Src, Op.getOperand(1));
++      SDValue RawBits =
++          Subtarget.is64Bit()
++              ? DAG.getNode(RISCVISD::FMV_X_ANYEXTW_RV64, DL, XLenVT, Src)
++              : DAG.getBitcast(XLenVT, Src);
++      SDValue Bits = DAG.getNode(ISD::AND, DL, XLenVT, RawBits,
++                                 DAG.getConstant(0xffffffffULL, DL, XLenVT));
++      // IEEE-754 RNE rounding to BF16 + quiet-NaN preservation (zero libcall).
++      SDValue AbsBits =
++          DAG.getNode(ISD::AND, DL, XLenVT, Bits,
++                      DAG.getConstant(0x7fffffffULL, DL, XLenVT));
++      SDValue ExpMask = DAG.getConstant(0x7f800000ULL, DL, XLenVT);
++      SDValue IsNaN =
++          DAG.getSetCC(DL, XLenVT, AbsBits, ExpMask, ISD::SETUGT);
++      SDValue Lsb = DAG.getNode(
++          ISD::AND, DL, XLenVT,
++          DAG.getNode(ISD::SRL, DL, XLenVT, Bits,
++                      DAG.getConstant(16, DL, XLenVT)),
++          DAG.getConstant(1, DL, XLenVT));
++      SDValue Bias = DAG.getNode(ISD::ADD, DL, XLenVT, Lsb,
++                                 DAG.getConstant(0x7fffULL, DL, XLenVT));
++      SDValue Rounded = DAG.getNode(
++          ISD::SRL, DL, XLenVT,
++          DAG.getNode(ISD::ADD, DL, XLenVT, Bits, Bias),
++          DAG.getConstant(16, DL, XLenVT));
++      SDValue QNaN = DAG.getNode(
++          ISD::OR, DL, XLenVT,
++          DAG.getNode(ISD::SRL, DL, XLenVT, Bits,
++                      DAG.getConstant(16, DL, XLenVT)),
++          DAG.getConstant(0x0040ULL, DL, XLenVT));
++      SDValue Bf16Bits =
++          DAG.getNode(ISD::SELECT, DL, XLenVT, IsNaN, QNaN, Rounded);
++      return DAG.getNode(RISCVISD::FMV_H_X, DL, MVT::bf16, Bf16Bits);
++    }
+     return lowerVectorFPExtendOrRound(Op, DAG);
+   case ISD::STRICT_FP_ROUND:
+   case ISD::STRICT_FP_EXTEND:
+diff --git a/llvm/lib/Target/RISCV/RISCVInsertWriteVFPCFG.cpp b/llvm/lib/Target/RISCV/RISCVInsertWriteVFPCFG.cpp
+new file mode 100644
+index 000000000000..907e5218b597
+--- /dev/null
++++ b/llvm/lib/Target/RISCV/RISCVInsertWriteVFPCFG.cpp
+@@ -0,0 +1,484 @@
++//===-- RISCVInsertWriteVFPCFG.cpp - Insert BDL vsetfpcfg Writes ----------===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++//
++// Inserts minimal, loop-hoisted, critical-edge-aware writes to the BDLv1-mini
++// CSR 0x801 (`vfpcfg`, encoded via `bdl.vsetfpcfg uimm4`) using a 4-bit
++// bitwise lattice:
++//   bit 0: fpRelu      (0 = standard FP, 1 = fused ReLU)
++//   bit 1: sew16Bf16   (0 = FP16, 1 = BF16)
++//   bit 2: fpFlush
++//   bit 3: sat
++//
++// Every controlled instruction receives an implicit `Uses = [VFPCFG]` operand,
++// and `BDL_VSETFPCFG` carries `Defs = [VFPCFG]` so post-RA scheduling cannot
++// reorder controlled vector FP operations across a mode change.
++//
++//===----------------------------------------------------------------------===//
++
++#include "MCTargetDesc/RISCVBaseInfo.h"
++#include "RISCV.h"
++#include "RISCVInstrInfo.h"
++#include "RISCVSubtarget.h"
++#include "llvm/ADT/SmallVector.h"
++#include "llvm/CodeGen/MachineBasicBlock.h"
++#include "llvm/CodeGen/MachineFunctionAnalysisManager.h"
++#include "llvm/CodeGen/MachineFunctionPass.h"
++#include "llvm/CodeGen/MachineInstrBuilder.h"
++#include "llvm/CodeGen/MachineLoopInfo.h"
++#include "llvm/CodeGen/MachinePassManager.h"
++#include "llvm/Support/Debug.h"
++#include <queue>
++
++using namespace llvm;
++
++#define DEBUG_TYPE "riscv-insert-write-vfpcfg"
++#define RISCV_INSERT_WRITE_VFPCFG_NAME "RISC-V Insert Write BDL VFPCFG Pass"
++
++namespace {
++
++struct VFPCFGReq {
++  uint8_t Mask = 0;
++  uint8_t Val = 0;
++
++  bool isNone() const { return Mask == 0; }
++  bool isCompatibleWith(const VFPCFGReq &Other) const {
++    uint8_t Overlap = Mask & Other.Mask;
++    return ((Val ^ Other.Val) & Overlap) == 0;
++  }
++  void merge(const VFPCFGReq &Other) {
++    assert(isCompatibleWith(Other));
++    Mask |= Other.Mask;
++    Val = (Val | (Other.Val & Other.Mask)) & Mask;
++  }
++};
++
++struct VFPCFGState {
++  bool Valid = false;
++  uint8_t KnownMask = 0;
++  uint8_t KnownVal = 0;
++
++  static VFPCFGState getUnknown() {
++    VFPCFGState S;
++    S.Valid = true;
++    S.KnownMask = 0;
++    S.KnownVal = 0;
++    return S;
++  }
++
++  static VFPCFGState getExact(uint8_t Imm4) {
++    VFPCFGState S;
++    S.Valid = true;
++    S.KnownMask = 0xF;
++    S.KnownVal = Imm4 & 0xF;
++    return S;
++  }
++
++  bool satisfies(VFPCFGReq R) const {
++    if (R.isNone())
++      return true;
++    return Valid && ((KnownMask & R.Mask) == R.Mask) &&
++           (((KnownVal ^ R.Val) & R.Mask) == 0);
++  }
++
++  uint8_t chooseEmitImm(VFPCFGReq R) const {
++    uint8_t Preserved = Valid ? (KnownVal & KnownMask & ~R.Mask) : 0;
++    return static_cast<uint8_t>((Preserved | (R.Val & R.Mask)) & 0xF);
++  }
++
++  VFPCFGState join(const VFPCFGState &Other) const {
++    if (!Other.Valid)
++      return *this;
++    if (!Valid)
++      return Other;
++    VFPCFGState Out;
++    Out.Valid = true;
++    Out.KnownMask =
++        static_cast<uint8_t>(KnownMask & Other.KnownMask &
++                             (~(KnownVal ^ Other.KnownVal) & 0xF));
++    Out.KnownVal = static_cast<uint8_t>(KnownVal & Out.KnownMask);
++    return Out;
++  }
++
++  bool operator==(const VFPCFGState &Other) const {
++    return Valid == Other.Valid && KnownMask == Other.KnownMask &&
++           KnownVal == Other.KnownVal;
++  }
++  bool operator!=(const VFPCFGState &Other) const { return !(*this == Other); }
++};
++
++static bool isExplicitCsr801Write(const MachineInstr &MI) {
++  switch (MI.getOpcode()) {
++  case RISCV::CSRRW:
++  case RISCV::CSRRWI:
++    return MI.getNumOperands() >= 2 && MI.getOperand(1).isImm() &&
++           MI.getOperand(1).getImm() == 0x801;
++  case RISCV::CSRRS:
++  case RISCV::CSRRC:
++    return MI.getNumOperands() >= 3 && MI.getOperand(1).isImm() &&
++           MI.getOperand(1).getImm() == 0x801 &&
++           (!MI.getOperand(2).isReg() || MI.getOperand(2).getReg() != RISCV::X0);
++  case RISCV::CSRRSI:
++  case RISCV::CSRRCI:
++    return MI.getNumOperands() >= 3 && MI.getOperand(1).isImm() &&
++           MI.getOperand(1).getImm() == 0x801 &&
++           (!MI.getOperand(2).isImm() || MI.getOperand(2).getImm() != 0);
++  default:
++    return false;
++  }
++}
++
++static bool clobbersVFPCFG(const MachineInstr &MI) {
++  return MI.isCall() || MI.isInlineAsm() || isExplicitCsr801Write(MI);
++}
++
++static VFPCFGReq getVFPCFGRequirement(const MachineInstr &MI) {
++  const MCInstrDesc &Desc = MI.getDesc();
++  const uint64_t TSFlags = Desc.TSFlags;
++  const RISCVII::AltFmtType AltFmt = RISCVII::getAltFmtType(TSFlags);
++
++  if (AltFmt == RISCVII::AltFmtType::AltFmt) {
++    // BF16 SEW=16 vector FP op: sew16Bf16=1 (bit1), fpRelu=0 (bit0).
++    return {0b0011, 0b0010};
++  }
++  if (AltFmt == RISCVII::AltFmtType::NotAltFmt) {
++    unsigned Log2SEW = 0;
++    if (RISCVII::hasSEWOp(TSFlags))
++      Log2SEW = MI.getOperand(RISCVII::getSEWOpNum(Desc)).getImm();
++    if (Log2SEW == 4) {
++      // FP16 SEW=16 vector FP op: sew16Bf16=0 (bit1), fpRelu=0 (bit0).
++      return {0b0011, 0b0000};
++    }
++    // FP32 vector FP & vsfu ops: require fpRelu=0 (bit0), bit1 don't-care.
++    return {0b0001, 0b0000};
++  }
++  return {0, 0};
++}
++
++class RISCVInsertWriteVFPCFGImpl {
++  const TargetInstrInfo *TII = nullptr;
++
++  struct BlockFlow {
++    VFPCFGState In;
++    VFPCFGState Out;
++    bool InQueue = false;
++  };
++
++  void computeForwardFlow(MachineFunction &MF,
++                          std::vector<BlockFlow> &Flow) const {
++    Flow.assign(MF.getNumBlockIDs(), BlockFlow{});
++    std::queue<const MachineBasicBlock *> WorkList;
++    for (const MachineBasicBlock &MBB : MF) {
++      WorkList.push(&MBB);
++      Flow[MBB.getNumber()].InQueue = true;
++    }
++
++    while (!WorkList.empty()) {
++      const MachineBasicBlock *MBB = WorkList.front();
++      WorkList.pop();
++      BlockFlow &BF = Flow[MBB->getNumber()];
++      BF.InQueue = false;
++
++      VFPCFGState InState;
++      if (MBB->isEntryBlock() || MBB->pred_empty()) {
++        InState = VFPCFGState::getUnknown();
++      } else {
++        for (const MachineBasicBlock *P : MBB->predecessors())
++          InState = InState.join(Flow[P->getNumber()].Out);
++      }
++      if (!InState.Valid)
++        continue;
++
++      BF.In = InState;
++      VFPCFGState Cur = InState;
++      for (const MachineInstr &MI : *MBB) {
++        if (MI.getOpcode() == RISCV::BDL_VSETFPCFG) {
++          Cur = VFPCFGState::getExact(
++              static_cast<uint8_t>(MI.getOperand(0).getImm()));
++          continue;
++        }
++        if (clobbersVFPCFG(MI)) {
++          Cur = VFPCFGState::getUnknown();
++          continue;
++        }
++        VFPCFGReq Req = getVFPCFGRequirement(MI);
++        if (!Req.isNone() && !Cur.satisfies(Req))
++          Cur = VFPCFGState::getExact(Cur.chooseEmitImm(Req));
++      }
++
++      if (Cur != BF.Out) {
++        BF.Out = Cur;
++        for (const MachineBasicBlock *S : MBB->successors()) {
++          if (!Flow[S->getNumber()].InQueue) {
++            Flow[S->getNumber()].InQueue = true;
++            WorkList.push(S);
++          }
++        }
++      }
++    }
++  }
++
++  bool hoistLoopVFPCFG(MachineFunction &MF, const MachineLoopInfo *MLI,
++                       const std::vector<BlockFlow> &Flow) const {
++    if (!MLI)
++      return false;
++
++    bool Changed = false;
++    SmallVector<MachineLoop *, 8> Loops;
++    for (MachineLoop *Top : *MLI) {
++      SmallVector<MachineLoop *, 4> Stack{Top};
++      while (!Stack.empty()) {
++        MachineLoop *L = Stack.pop_back_val();
++        Loops.push_back(L);
++        for (MachineLoop *Sub : L->getSubLoops())
++          Stack.push_back(Sub);
++      }
++    }
++
++    // Visit outermost loops first so invariant mode writes hoist as high as
++    // possible.
++    for (MachineLoop *L : Loops) {
++      MachineBasicBlock *PH = L->getLoopPreheader();
++      MachineBasicBlock *Header = L->getHeader();
++      if (!PH || !Header)
++        continue;
++
++      bool HasClobberOrExplicit = false;
++      bool Compatible = true;
++      VFPCFGReq CombinedReq;
++      for (const MachineBasicBlock *MBB : L->blocks()) {
++        for (const MachineInstr &MI : *MBB) {
++          if (MI.getOpcode() == RISCV::BDL_VSETFPCFG || clobbersVFPCFG(MI)) {
++            HasClobberOrExplicit = true;
++            break;
++          }
++          VFPCFGReq Req = getVFPCFGRequirement(MI);
++          if (Req.isNone())
++            continue;
++          if (!CombinedReq.isCompatibleWith(Req)) {
++            Compatible = false;
++            break;
++          }
++          CombinedReq.merge(Req);
++        }
++        if (HasClobberOrExplicit || !Compatible)
++          break;
++      }
++
++      if (HasClobberOrExplicit || !Compatible || CombinedReq.isNone())
++        continue;
++
++      const VFPCFGState &PHOut = Flow[PH->getNumber()].Out;
++      if (PHOut.satisfies(CombinedReq))
++        continue;
++
++      uint8_t Imm4 = PHOut.chooseEmitImm(CombinedReq);
++      BuildMI(*PH, PH->getFirstTerminator(), DebugLoc(),
++              TII->get(RISCV::BDL_VSETFPCFG))
++          .addImm(Imm4);
++      Changed = true;
++    }
++    return Changed;
++  }
++
++  // Returns the first VFPCFG requirement encountered in MBB before any clobber
++  // or explicit vsetfpcfg.
++  static VFPCFGReq getBlockEntryRequirement(const MachineBasicBlock &MBB) {
++    for (const MachineInstr &MI : MBB) {
++      if (MI.getOpcode() == RISCV::BDL_VSETFPCFG || clobbersVFPCFG(MI))
++        return {0, 0};
++      VFPCFGReq Req = getVFPCFGRequirement(MI);
++      if (!Req.isNone())
++        return Req;
++    }
++    return {0, 0};
++  }
++
++  bool splitCriticalEdgesForVFPCFG(MachineFunction &MF,
++                                   const std::vector<BlockFlow> &Flow,
++                                   Pass *LegacyP,
++                                   MachineFunctionAnalysisManager *MFAM) const {
++    SmallVector<std::pair<MachineBasicBlock *, MachineBasicBlock *>, 4>
++        EdgesToFix;
++    SmallVector<uint8_t, 4> EdgeImms;
++
++    for (MachineBasicBlock &MBB : MF) {
++      if (MBB.pred_size() < 2)
++        continue;
++      VFPCFGReq EntryReq = getBlockEntryRequirement(MBB);
++      if (EntryReq.isNone())
++        continue;
++      if (Flow[MBB.getNumber()].In.satisfies(EntryReq))
++        continue;
++
++      bool AnySatisfied = false;
++      bool AnyUnsatisfied = false;
++      for (MachineBasicBlock *P : MBB.predecessors()) {
++        if (Flow[P->getNumber()].Out.satisfies(EntryReq))
++          AnySatisfied = true;
++        else
++          AnyUnsatisfied = true;
++      }
++      if (!AnySatisfied || !AnyUnsatisfied)
++        continue;
++
++      for (MachineBasicBlock *P : MBB.predecessors()) {
++        const VFPCFGState &POut = Flow[P->getNumber()].Out;
++        if (POut.satisfies(EntryReq))
++          continue;
++        if (P->succ_size() == 1 || P->canSplitCriticalEdge(&MBB)) {
++          EdgesToFix.push_back({P, &MBB});
++          EdgeImms.push_back(POut.chooseEmitImm(EntryReq));
++        }
++      }
++    }
++
++    bool Changed = false;
++    for (size_t I = 0; I < EdgesToFix.size(); ++I) {
++      MachineBasicBlock *Pred = EdgesToFix[I].first;
++      MachineBasicBlock *Succ = EdgesToFix[I].second;
++      uint8_t Imm4 = EdgeImms[I];
++      if (Pred->succ_size() == 1) {
++        BuildMI(*Pred, Pred->getFirstTerminator(), DebugLoc(),
++                TII->get(RISCV::BDL_VSETFPCFG))
++            .addImm(Imm4);
++        Changed = true;
++      } else {
++        MachineBasicBlock *SplitBB =
++            LegacyP ? Pred->SplitCriticalEdge(Succ, *LegacyP)
++                    : (MFAM ? Pred->SplitCriticalEdge(Succ, *MFAM) : nullptr);
++        if (SplitBB) {
++          BuildMI(*SplitBB, SplitBB->getFirstTerminator(), DebugLoc(),
++                  TII->get(RISCV::BDL_VSETFPCFG))
++              .addImm(Imm4);
++          Changed = true;
++        }
++      }
++    }
++    return Changed;
++  }
++
++public:
++  bool runOnMachineFunction(MachineFunction &MF, const MachineLoopInfo *MLI,
++                            Pass *LegacyP,
++                            MachineFunctionAnalysisManager *MFAM) {
++    const RISCVSubtarget &ST = MF.getSubtarget<RISCVSubtarget>();
++    if (!ST.hasVendorXBDLRVV())
++      return false;
++
++    TII = ST.getInstrInfo();
++
++    bool HasControlledInstr = false;
++    for (const MachineBasicBlock &MBB : MF) {
++      for (const MachineInstr &MI : MBB) {
++        if (!getVFPCFGRequirement(MI).isNone()) {
++          HasControlledInstr = true;
++          break;
++        }
++      }
++      if (HasControlledInstr)
++        break;
++    }
++    if (!HasControlledInstr)
++      return false;
++
++    std::vector<BlockFlow> Flow;
++    computeForwardFlow(MF, Flow);
++
++    bool Changed = false;
++    if (hoistLoopVFPCFG(MF, MLI, Flow)) {
++      Changed = true;
++      computeForwardFlow(MF, Flow);
++    }
++
++    if (splitCriticalEdgesForVFPCFG(MF, Flow, LegacyP, MFAM)) {
++      Changed = true;
++      computeForwardFlow(MF, Flow);
++    }
++
++    for (MachineBasicBlock &MBB : MF) {
++      VFPCFGState Cur = Flow[MBB.getNumber()].In;
++      if (!Cur.Valid)
++        Cur = VFPCFGState::getUnknown();
++
++      for (MachineInstr &MI : MBB) {
++        if (MI.getOpcode() == RISCV::BDL_VSETFPCFG) {
++          Cur = VFPCFGState::getExact(
++              static_cast<uint8_t>(MI.getOperand(0).getImm()));
++          continue;
++        }
++        if (clobbersVFPCFG(MI)) {
++          Cur = VFPCFGState::getUnknown();
++          continue;
++        }
++        VFPCFGReq Req = getVFPCFGRequirement(MI);
++        if (Req.isNone())
++          continue;
++
++        if (!Cur.satisfies(Req)) {
++          uint8_t Imm4 = Cur.chooseEmitImm(Req);
++          BuildMI(MBB, MI, MI.getDebugLoc(), TII->get(RISCV::BDL_VSETFPCFG))
++              .addImm(Imm4);
++          Cur = VFPCFGState::getExact(Imm4);
++          Changed = true;
++        }
++        if (!MI.readsRegister(RISCV::VFPCFG, /*TRI=*/nullptr)) {
++          MI.addOperand(MachineOperand::CreateReg(RISCV::VFPCFG,
++                                                  /*IsDef=*/false,
++                                                  /*IsImp=*/true));
++          Changed = true;
++        }
++      }
++    }
++
++    return Changed;
++  }
++};
++
++class RISCVInsertWriteVFPCFGLegacy : public MachineFunctionPass {
++public:
++  static char ID;
++
++  RISCVInsertWriteVFPCFGLegacy() : MachineFunctionPass(ID) {}
++
++  bool runOnMachineFunction(MachineFunction &MF) override {
++    auto *MLIWrapper = getAnalysisIfAvailable<MachineLoopInfoWrapperPass>();
++    const MachineLoopInfo *MLI = MLIWrapper ? &MLIWrapper->getLI() : nullptr;
++    RISCVInsertWriteVFPCFGImpl Impl;
++    return Impl.runOnMachineFunction(MF, MLI, this, nullptr);
++  }
++
++  void getAnalysisUsage(AnalysisUsage &AU) const override {
++    AU.addUsedIfAvailable<MachineLoopInfoWrapperPass>();
++    MachineFunctionPass::getAnalysisUsage(AU);
++  }
++
++  StringRef getPassName() const override {
++    return RISCV_INSERT_WRITE_VFPCFG_NAME;
++  }
++};
++
++} // end anonymous namespace
++
++char RISCVInsertWriteVFPCFGLegacy::ID = 0;
++
++INITIALIZE_PASS(RISCVInsertWriteVFPCFGLegacy, DEBUG_TYPE,
++                RISCV_INSERT_WRITE_VFPCFG_NAME, false, false)
++
++FunctionPass *llvm::createRISCVInsertWriteVFPCFGLegacyPass() {
++  return new RISCVInsertWriteVFPCFGLegacy();
++}
++
++PreservedAnalyses
++RISCVInsertWriteVFPCFGPass::run(MachineFunction &MF,
++                                MachineFunctionAnalysisManager &MFAM) {
++  auto *MLI = MFAM.getCachedResult<MachineLoopAnalysis>(MF);
++  RISCVInsertWriteVFPCFGImpl Impl;
++  bool Changed = Impl.runOnMachineFunction(MF, MLI, nullptr, &MFAM);
++  return Changed ? getMachineFunctionPassPreservedAnalyses()
++                 : PreservedAnalyses::all();
++}
+diff --git a/llvm/lib/Target/RISCV/RISCVPassRegistry.def b/llvm/lib/Target/RISCV/RISCVPassRegistry.def
+index 56ba9e964b10..10a4eb56b4f9 100644
+--- a/llvm/lib/Target/RISCV/RISCVPassRegistry.def
++++ b/llvm/lib/Target/RISCV/RISCVPassRegistry.def
+@@ -49,6 +49,7 @@ MACHINE_FUNCTION_PASS("riscv-indirect-branch-tracking",
+ MACHINE_FUNCTION_PASS("riscv-insert-read-write-csr",
+                       RISCVInsertReadWriteCSRPass())
+ MACHINE_FUNCTION_PASS("riscv-insert-vsetvli", RISCVInsertVSETVLIPass())
++MACHINE_FUNCTION_PASS("riscv-insert-write-vfpcfg", RISCVInsertWriteVFPCFGPass())
+ MACHINE_FUNCTION_PASS("riscv-insert-write-vxrm", RISCVInsertWriteVXRMPass())
+ MACHINE_FUNCTION_PASS("riscv-isel", RISCVISelDAGToDAGPass(*this, getOptLevel()))
+ MACHINE_FUNCTION_PASS("riscv-late-branch-opt", RISCVLateBranchOptPass())
+diff --git a/llvm/lib/Target/RISCV/RISCVSubtarget.h b/llvm/lib/Target/RISCV/RISCVSubtarget.h
+index 33e9170ae28e..f2e00cba2f75 100644
+--- a/llvm/lib/Target/RISCV/RISCVSubtarget.h
++++ b/llvm/lib/Target/RISCV/RISCVSubtarget.h
+@@ -333,11 +333,13 @@ public:
+   bool hasVInstructionsF16Minimal() const { return HasStdExtZvfhmin; }
+   bool hasVInstructionsF16() const { return HasStdExtZvfh; }
+   bool hasVInstructionsBF16Minimal() const {
+-    return HasStdExtZvfbfmin || HasStdExtZvfbfa;
++    return HasStdExtZvfbfmin || HasStdExtZvfbfa || HasVendorXBDLRVV;
+   }
+   bool hasVInstructionsF32() const { return HasStdExtZve32f; }
+   bool hasVInstructionsF64() const { return HasStdExtZve64d; }
+-  bool hasVInstructionsBF16() const { return HasStdExtZvfbfa; }
++  bool hasVInstructionsBF16() const {
++    return HasStdExtZvfbfa || HasVendorXBDLRVV;
++  }
+   // F16 and F64 both require F32.
+   bool hasVInstructionsAnyF() const { return hasVInstructionsF32(); }
+   bool hasVInstructionsFullMultiply() const { return HasStdExtV; }
+diff --git a/llvm/lib/Target/RISCV/RISCVTargetMachine.cpp b/llvm/lib/Target/RISCV/RISCVTargetMachine.cpp
+index af1e948c4d0c..74784bbb55bb 100644
+--- a/llvm/lib/Target/RISCV/RISCVTargetMachine.cpp
++++ b/llvm/lib/Target/RISCV/RISCVTargetMachine.cpp
+@@ -118,6 +118,7 @@ extern "C" LLVM_ABI LLVM_EXTERNAL_VISIBILITY void LLVMInitializeRISCVTarget() {
+   initializeRISCVInsertVSETVLILegacyPass(*PR);
+   initializeRISCVInsertReadWriteCSRLegacyPass(*PR);
+   initializeRISCVInsertWriteVXRMLegacyPass(*PR);
++  initializeRISCVInsertWriteVFPCFGLegacyPass(*PR);
+   initializeRISCVLandingPadSetupLegacyPass(*PR);
+   initializeRISCVDAGToDAGISelLegacyPass(*PR);
+   initializeRISCVMoveMergeLegacyPass(*PR);
+@@ -647,6 +648,7 @@ void RISCVPassConfig::addPreRegAlloc() {
+ 
+   addPass(createRISCVInsertReadWriteCSRLegacyPass());
+   addPass(createRISCVInsertWriteVXRMLegacyPass());
++  addPass(createRISCVInsertWriteVFPCFGLegacyPass());
+   addPass(createRISCVLandingPadSetupLegacyPass());
+   addPass(createRISCVVMV0EliminationLegacyPass());
+ }
+diff --git a/llvm/lib/Target/RISCV/RISCVVSETVLIInfoAnalysis.cpp b/llvm/lib/Target/RISCV/RISCVVSETVLIInfoAnalysis.cpp
+index d86ac529679c..a6ac0d9bd7c9 100644
+--- a/llvm/lib/Target/RISCV/RISCVVSETVLIInfoAnalysis.cpp
++++ b/llvm/lib/Target/RISCV/RISCVVSETVLIInfoAnalysis.cpp
+@@ -313,8 +313,10 @@ DemandedFields getDemanded(const MachineInstr &MI, const RISCVSubtarget *ST) {
+     Res.MaskPolicy = false;
+   }
+ 
+-  Res.AltFmt = RISCVII::getAltFmtType(MI.getDesc().TSFlags) !=
+-               RISCVII::AltFmtType::DontCare;
++  Res.AltFmt = (ST->hasVendorXBDLRVV() && !ST->hasStdExtZvfbfa())
++                   ? false
++                   : (RISCVII::getAltFmtType(MI.getDesc().TSFlags) !=
++                      RISCVII::AltFmtType::DontCare);
+   Res.TWiden = RISCVII::hasTWidenOp(MI.getDesc().TSFlags) ||
+                RISCVInstrInfo::isXSfmmVectorConfigInstr(MI);
+ 
+@@ -425,7 +427,10 @@ RISCVVSETVLIInfoAnalysis::computeInfoForInstr(const MachineInstr &MI) const {
+ 
+   RISCVVType::VLMUL VLMul = RISCVII::getLMul(TSFlags);
+ 
+-  bool AltFmt = RISCVII::getAltFmtType(TSFlags) == RISCVII::AltFmtType::AltFmt;
++  bool AltFmt = (ST->hasVendorXBDLRVV() && !ST->hasStdExtZvfbfa())
++                    ? false
++                    : (RISCVII::getAltFmtType(TSFlags) ==
++                       RISCVII::AltFmtType::AltFmt);
+   InstrInfo.setAltFmt(AltFmt);
+ 
+   unsigned Log2SEW = getSEWOp(MI).getImm();
+diff --git a/llvm/test/CodeGen/RISCV/xbdl-intrinsics-and-bf16.ll b/llvm/test/CodeGen/RISCV/xbdl-intrinsics-and-bf16.ll
+new file mode 100644
+index 000000000000..1e465d2a879f
+--- /dev/null
++++ b/llvm/test/CodeGen/RISCV/xbdl-intrinsics-and-bf16.ll
+@@ -0,0 +1,198 @@
++; RUN: llc -mtriple=riscv64 -mcpu=bdl-v1-mini -O2 -verify-machineinstrs < %s \
++; RUN:   | FileCheck %s
++
++; 1. Verify GPRNoX0 constant-0 materialization via ADDI (never x0 in rs1).
++define void @test_nonzero_x0_materialization() #0 {
++; CHECK-LABEL: test_nonzero_x0_materialization:
++; CHECK:       li [[R1:[a-z0-9]+]], 0
++; CHECK-NOT:   bdl.dmac.csrw 0, zero
++; CHECK:       bdl.dmac.csrw 0, [[R1]]
++; CHECK-NOT:   bdl.event.ctrl0.w 5, zero
++; CHECK:       bdl.event.ctrl0.w 5,
++  call void @llvm.riscv.bdl.dmac.csrw(i32 0, i64 0)
++  call void @llvm.riscv.bdl.event.ctrl0.write(i32 5, i64 0)
++  ret void
++}
++
++; 2. Verify PreEmit atomic bundle physical adjacency (v.inquire + v.arrive,
++;    m.clear + fence, m.inquire + fence + csrr 0x811, dma launch bundle).
++define i64 @test_preemit_atomic_bundles(i64 %exec, i64 %wait_shl2, i64 %w1c) #0 {
++; CHECK-LABEL: test_preemit_atomic_bundles:
++; CHECK:       bdl.v.inquire zero, 3
++; CHECK-NEXT:  bdl.v.arrive 3
++; CHECK:       bdl.m.clear 4
++; CHECK-NEXT:  fence
++; CHECK:       bdl.dmac.csrc 18,
++; CHECK-NEXT:  bdl.dma.event.wait 6,
++; CHECK-NEXT:  bdl.dma.event.clear 6
++; CHECK-NEXT:  bdl.dma.launch
++; CHECK:       bdl.m.inquire 4
++; CHECK-NEXT:  fence rw, rw
++; CHECK-NEXT:  csrr a0, 2065
++  call void @llvm.riscv.bdl.rvv.inquire.and.arrive(i32 3)
++  call void @llvm.riscv.bdl.rvm.clear.and.fence(i32 4)
++  call void @llvm.riscv.bdl.dma.launch.bundle(i32 1, i32 3, i32 6, i64 %wait_shl2, i64 %w1c, i64 %exec)
++  %p = call i64 @llvm.riscv.bdl.rvm.inquire.phase(i32 4)
++  ret i64 %p
++}
++
++; 3. Verify Ztt memory/compute/amestatus W0C & system fence.i.
++define void @test_ztt_and_sys(ptr %spm, i64 %stride) #0 {
++; CHECK-LABEL: test_ztt_and_sys:
++; CHECK:       bdl.mls.st 0, (a0), a1
++; CHECK:       bdl.mlfactor.mx 16, (a0), a1
++; CHECK:       bdl.mlsparse 17, (a0), a1
++; CHECK:       bdl.mmul.2d 0, 0, 0
++; CHECK:       bdl.mss.tst 8, (a0), a1
++; CHECK:       csrw 2048, zero
++; CHECK:       fence.i
++  call void @llvm.riscv.bdl.ztt.mls.st(i32 0, ptr %spm, i64 %stride)
++  call void @llvm.riscv.bdl.ztt.mlfactor.mx(i32 16, ptr %spm, i64 %stride)
++  call void @llvm.riscv.bdl.ztt.mlsparse(i32 17, ptr %spm, i64 %stride)
++  call void @llvm.riscv.bdl.ztt.mmul.2d(i32 0, i32 0, i32 0)
++  call void @llvm.riscv.bdl.ztt.mss.tst(i32 8, ptr %spm, i64 %stride)
++  call void @llvm.riscv.bdl.ztt.clear.amestatus.w0c()
++  call void @llvm.riscv.bdl.fence.i()
++  ret void
++}
++
++; 4. Verify native fixed-length VLEN=256 BF16 vector codegen (ZERO vfwcvtbf16,
++;    ZERO vfncvtbf16, ZERO e16alt) + RISCVInsertWriteVFPCFGPass + vsfu/vtredmv.
++define void @test_fixed_bf16_and_custom2(ptr %in, ptr %out) #0 {
++; CHECK-LABEL: test_fixed_bf16_and_custom2:
++; CHECK-NOT:   vfwcvtbf16
++; CHECK-NOT:   vfncvtbf16
++; CHECK-NOT:   e16alt
++; CHECK:       bdl.vsetfpcfg 2
++; CHECK:       vfwcvt.f.f.v
++; CHECK:       bdl.vsfu.exp2.v
++; CHECK:       bdl.vtredmv.v
++; CHECK:       vfncvt.f.f.w
++  %x = load <16 x bfloat>, ptr %in, align 32
++  %xf = fpext <16 x bfloat> %x to <16 x float>
++  %ef = call <16 x float> @llvm.riscv.bdl.vsfu.v16f32(i32 0, <16 x float> %xf, i64 16)
++  %s1 = shufflevector <16 x float> %ef, <16 x float> poison, <8 x i32> <i32 0, i32 1, i32 2, i32 3, i32 4, i32 5, i32 6, i32 7>
++  %bc = call <16 x float> @llvm.riscv.bdl.vtredmv.v16f32.v8f32(<8 x float> %s1, i64 16)
++  %prod = fmul <16 x float> %ef, %bc
++  %y = fptrunc <16 x float> %prod to <16 x bfloat>
++  store <16 x bfloat> %y, ptr %out, align 32
++  ret void
++}
++
++; 5. Verify fpRelu=0 guard: after explicit bdl.vsetfpcfg 3 (fpRelu=1, bf16=1),
++;    subsequent standard BF16 op forces bdl.vsetfpcfg 2 to clear fpRelu.
++define <16 x bfloat> @test_vfpcfg_fprelu_reset(<16 x bfloat> %a, <16 x bfloat> %b) #0 {
++; CHECK-LABEL: test_vfpcfg_fprelu_reset:
++; CHECK:       bdl.vsetfpcfg 3
++; CHECK:       bdl.vsetfpcfg 2
++; CHECK:       vfadd.vv
++  call void @llvm.riscv.bdl.vsetfpcfg(i32 3)
++  %r = fadd <16 x bfloat> %a, %b
++  ret <16 x bfloat> %r
++}
++
++; 6. Verify VFPCFG hoisting out of loop body.
++define void @test_vfpcfg_loop_hoist(ptr %a, ptr %b, ptr %c, i64 %n) #0 {
++; CHECK-LABEL: test_vfpcfg_loop_hoist:
++; CHECK:       bdl.vsetfpcfg 2
++; CHECK:     .LBB
++; CHECK-NOT:   bdl.vsetfpcfg
++; CHECK:       vfadd.vv
++; CHECK:       blt
++entry:
++  %cmp0 = icmp sgt i64 %n, 0
++  br i1 %cmp0, label %loop, label %exit
++
++loop:
++  %i = phi i64 [ 0, %entry ], [ %inc, %loop ]
++  %pa = getelementptr <16 x bfloat>, ptr %a, i64 %i
++  %pb = getelementptr <16 x bfloat>, ptr %b, i64 %i
++  %pc = getelementptr <16 x bfloat>, ptr %c, i64 %i
++  %va = load <16 x bfloat>, ptr %pa, align 32
++  %vb = load <16 x bfloat>, ptr %pb, align 32
++  %vc = fadd <16 x bfloat> %va, %vb
++  store <16 x bfloat> %vc, ptr %pc, align 32
++  %inc = add nuw nsw i64 %i, 1
++  %cond = icmp slt i64 %inc, %n
++  br i1 %cond, label %loop, label %exit
++
++exit:
++  ret void
++}
++
++; 7. Verify critical-edge splitting for VFPCFG: pred1 already establishes BF16
++;    (vfpcfg=2), while pred2 branches either to merge (BF16) or sibling (no FP).
++;    Splitting pred2->merge keeps sibling free of vfpcfg side effects and avoids
++;    re-emitting bdl.vsetfpcfg inside merge when coming from pred1.
++define <16 x bfloat> @test_vfpcfg_critical_edge(i1 %c1, i1 %c2, <16 x bfloat> %a, <16 x bfloat> %b, ptr %out_sib) #0 {
++; CHECK-LABEL: test_vfpcfg_critical_edge:
++; CHECK:       bdl.vsetfpcfg 2
++; CHECK:       vfadd.vv
++entry:
++  br i1 %c1, label %pred1, label %pred2
++
++pred1:
++  %p1 = fadd <16 x bfloat> %a, %b
++  br label %merge
++
++pred2:
++  br i1 %c2, label %merge, label %sibling
++
++sibling:
++  store i64 42, ptr %out_sib, align 8
++  ret <16 x bfloat> %a
++
++merge:
++  %v = phi <16 x bfloat> [ %p1, %pred1 ], [ %a, %pred2 ]
++  %res = fmul <16 x bfloat> %v, %b
++  ret <16 x bfloat> %res
++}
++
++; 8. Verify masked vsfu (v0.t + VRNoV0) and vcvtm.scale with proven vl=8.
++define <16 x i8> @test_masked_sfu_and_vcvtm_scale(<16 x float> %x, <16 x float> %pt, <16 x i1> %m, <16 x bfloat> %bf, ptr %outf) #0 {
++; CHECK-LABEL: test_masked_sfu_and_vcvtm_scale:
++; CHECK:       bdl.vsfu.rcp.v v{{[1-9][0-9]*}}, v{{[0-9]+}}, v0.t
++; CHECK:       bdl.vsetfpcfg 2
++; CHECK:       bdl.vcvtm.scale.fp4.v
++  %r = call <16 x float> @llvm.riscv.bdl.vsfu.mask.v16f32.v16i1(i32 2, <16 x float> %pt, <16 x float> %x, <16 x i1> %m, i64 16)
++  store <16 x float> %r, ptr %outf, align 32
++  %sc = call <16 x i8> @llvm.riscv.bdl.vcvtm.scale.v16i8.v16bf16(i32 0, <16 x bfloat> %bf, i64 8)
++  ret <16 x i8> %sc
++}
++
++; 9. Verify scalar bfloat <-> float compiles inline with ZERO libcalls and ZERO Zfbfmin opcodes.
++define bfloat @test_scalar_bf16_roundtrip(float %x) #0 {
++; CHECK-LABEL: test_scalar_bf16_roundtrip:
++; CHECK-NOT:   __truncsfbf2
++; CHECK-NOT:   __extendbfsf2
++; CHECK-NOT:   fcvt.bf16.s
++; CHECK-NOT:   fcvt.s.bf16
++; CHECK:       fmv.x.w
++; CHECK:       ret
++  %b = fptrunc float %x to bfloat
++  %f = fpext bfloat %b to float
++  %sum = fadd float %f, %x
++  %out = fptrunc float %sum to bfloat
++  ret bfloat %out
++}
++
++declare void @llvm.riscv.bdl.dmac.csrw(i32, i64)
++declare void @llvm.riscv.bdl.event.ctrl0.write(i32, i64)
++declare void @llvm.riscv.bdl.rvv.inquire.and.arrive(i32)
++declare void @llvm.riscv.bdl.rvm.clear.and.fence(i32)
++declare void @llvm.riscv.bdl.dma.launch.bundle(i32, i32, i32, i64, i64, i64)
++declare i64 @llvm.riscv.bdl.rvm.inquire.phase(i32)
++declare void @llvm.riscv.bdl.ztt.mls.st(i32, ptr, i64)
++declare void @llvm.riscv.bdl.ztt.mlfactor.mx(i32, ptr, i64)
++declare void @llvm.riscv.bdl.ztt.mlsparse(i32, ptr, i64)
++declare void @llvm.riscv.bdl.ztt.mmul.2d(i32, i32, i32)
++declare void @llvm.riscv.bdl.ztt.mss.tst(i32, ptr, i64)
++declare void @llvm.riscv.bdl.ztt.clear.amestatus.w0c()
++declare void @llvm.riscv.bdl.fence.i()
++declare void @llvm.riscv.bdl.vsetfpcfg(i32)
++declare <16 x float> @llvm.riscv.bdl.vsfu.v16f32(i32, <16 x float>, i64)
++declare <16 x float> @llvm.riscv.bdl.vsfu.mask.v16f32.v16i1(i32, <16 x float>, <16 x float>, <16 x i1>, i64)
++declare <16 x float> @llvm.riscv.bdl.vtredmv.v16f32.v8f32(<8 x float>, i64)
++declare <16 x i8> @llvm.riscv.bdl.vcvtm.scale.v16i8.v16bf16(i32, <16 x bfloat>, i64)
++
++attributes #0 = { nounwind vscale_range(4,4) }
+diff --git a/llvm/test/CodeGen/RISCV/xbdl-invalid-isel.ll b/llvm/test/CodeGen/RISCV/xbdl-invalid-isel.ll
+new file mode 100644
+index 000000000000..3d4476d1b5a8
+--- /dev/null
++++ b/llvm/test/CodeGen/RISCV/xbdl-invalid-isel.ll
+@@ -0,0 +1,34 @@
++; RUN: split-file %s %t
++; RUN: not --crash llc -mtriple=riscv64 -mcpu=bdl-v1-mini -O2 < %t/scale-vl9.ll 2>&1 \
++; RUN:   | FileCheck -check-prefix=ERR-SCALE-VL %s
++; RUN: not --crash llc -mtriple=riscv64 -mcpu=bdl-v1-mini -O2 < %t/scale-dyn.ll 2>&1 \
++; RUN:   | FileCheck -check-prefix=ERR-SCALE-VL %s
++; RUN: not --crash llc -mtriple=riscv64 -mcpu=bdl-v1-mini -O2 < %t/mlfactor-acc.ll 2>&1 \
++; RUN:   | FileCheck -check-prefix=ERR-ZTT-MR5 %s
++
++; ERR-SCALE-VL: bdl.vcvtm.scale requires compile-time proven 1 <= vl <= 8
++; ERR-ZTT-MR5: Invalid mr5 register slot for BDL Ztt memory intrinsic
++
++;--- scale-vl9.ll
++define <16 x i8> @bad_scale_vl9(<16 x bfloat> %bf) #0 {
++  %sc = call <16 x i8> @llvm.riscv.bdl.vcvtm.scale.v16i8.v16bf16(i32 0, <16 x bfloat> %bf, i64 9)
++  ret <16 x i8> %sc
++}
++declare <16 x i8> @llvm.riscv.bdl.vcvtm.scale.v16i8.v16bf16(i32, <16 x bfloat>, i64)
++attributes #0 = { nounwind vscale_range(4,4) }
++
++;--- scale-dyn.ll
++define <16 x i8> @bad_scale_dyn(<16 x bfloat> %bf, i64 %vl) #0 {
++  %sc = call <16 x i8> @llvm.riscv.bdl.vcvtm.scale.v16i8.v16bf16(i32 0, <16 x bfloat> %bf, i64 %vl)
++  ret <16 x i8> %sc
++}
++declare <16 x i8> @llvm.riscv.bdl.vcvtm.scale.v16i8.v16bf16(i32, <16 x bfloat>, i64)
++attributes #0 = { nounwind vscale_range(4,4) }
++
++;--- mlfactor-acc.ll
++define void @bad_mlfactor_acc(ptr %spm, i64 %stride) #0 {
++  call void @llvm.riscv.bdl.ztt.mlfactor.mx(i32 8, ptr %spm, i64 %stride)
++  ret void
++}
++declare void @llvm.riscv.bdl.ztt.mlfactor.mx(i32, ptr, i64)
++attributes #0 = { nounwind vscale_range(4,4) }
+-- 
+2.34.1
+

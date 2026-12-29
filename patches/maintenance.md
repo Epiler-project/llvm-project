@@ -9,49 +9,54 @@
 - **Frozen Monorepo Baseline**: `b749d560146d1c98cd4efa07b38ddcc5218319cf`
 - **Core Patch Stack Base**: `c671f2d90ca9a3d70a9f00d66074ef65050380ee` (`patches/core/0001..0003`)
 
-All TReX-specific compiler delta above `e2aaada9f561` is captured verbatim as a strictly ordered, namespace-isolated three-tier `git format-patch` series under `patches/{core,tenstorrent,dayan}/`.
+All TReX-specific compiler delta above `e2aaada9f561` is captured verbatim as a strictly ordered, namespace-isolated five-tier `git format-patch` series under `patches/{core,tenstorrent,dayan,spacemit,bdl}/`.
 
-## 2. Three-Tier Patch Series (`patches/{core,tenstorrent,dayan}/`)
+## 2. Five-Tier Patch Series (`patches/{core,tenstorrent,dayan,spacemit,bdl}/`)
 
 | Tier | Patch Files | Scope & Subtarget Isolation Boundary |
 |------|-------------|--------------------------------------|
-| **`patches/core/`** | `0001`..`0004` | Generic build/TableGen robustness (`0001`), runtime-only `LLVMObjectSupport` split + `check-backend-partition.py` (`0002`), `PreserveIterations` / `RegAllocFast` `BUNDLE` / RISC-V `Zaamo` / minimal MLIR hooks (`0003`), and unified `check-backend-partition.py` v2 (`0004`). **Zero vendor intrinsics or target passes.** |
-| **`patches/tenstorrent/`** | `0101`..`0106` | Tenstorrent Wormhole B0 (`+xtttensixwh`) and Blackhole (`+xtttensixbh`) RISC-V MC/disassembler, dual-gen `@llvm.tt.{wh,bh}.*` (`IntrinsicsTT.td`), bound lowering, structured replay, and hazard verifier. Strictly gated by `FeatureVendorXTTTensix{WH,BH}`; zero Dayan/BOSC symbols. |
-| **`patches/dayan/`** | `0201`..`0202` | OpenDayan `RVTNG v2` (`+tx*` / `+ztx*`) 64-bit RISC-V MC/disassembler/Clang builtins, `IntrinsicsRISCVTX.td`, `RISCVInstrRVT.td`, and 8-byte alignment `TSFlags` (`Requires64BitAlignmentShift` guarded by `static_assert(< 64)`). Strictly gated by `HasTX*OrZTX*`; zero Tensix/BOSC symbols. |
+| **`patches/core/`** | `0001`..`0004` | Generic build/TableGen robustness (`0001`), runtime-only `LLVMObjectSupport` split + `check-backend-partition.py` (`0002`), `PreserveIterations` / `RegAllocFast` `BUNDLE` / RISC-V `Zaamo` / minimal MLIR hooks (`0003`), and unified five-tier `check-backend-partition.py` (`0004`, `--bdl {absent,l2-clean}`). **Zero vendor intrinsics or target passes.** |
+| **`patches/tenstorrent/`** | `0101`..`0106` | Tenstorrent Wormhole B0 (`+xtttensixwh`) and Blackhole (`+xtttensixbh`) RISC-V MC/disassembler, dual-gen `@llvm.tt.{wh,bh}.*` (`IntrinsicsTT.td`), bound lowering, structured replay, and hazard verifier. Strictly gated by `FeatureVendorXTTTensix{WH,BH}`; zero Dayan/SpacemiT/BDL/BOSC symbols. |
+| **`patches/dayan/`** | `0201`..`0202` | OpenDayan `RVTNG v2` (`+tx*` / `+ztx*`) 64-bit RISC-V MC/disassembler/Clang builtins, `IntrinsicsRISCVTX.td`, `RISCVInstrRVT.td`, and 8-byte alignment `TSFlags` (`Requires64BitAlignmentShift` guarded by `static_assert(< 64)`). Strictly gated by `HasTX*OrZTX*`; zero Tensix/SpacemiT/BDL/BOSC symbols. |
+| **`patches/spacemit/`** | `0401` | SpacemiT K3 `spacemit-a100` scheduling model and typed `XSMT` (`@llvm.riscv.smt.*`) intrinsics + ISel. Strictly gated by `XSMT*`; zero Tensix/Dayan/BDL/BOSC symbols. |
+| **`patches/bdl/`** | `0301`..`0302` | BDLv1-mini (`-mcpu=bdl-v1-mini`, `+xbdldma/+xbdlevt/+xbdlztt/+xbdlrvv`) D1–D6 MC/disassembler/intrinsics (`IntrinsicsRISCVXBDL.td`, `RISCVInstrFormatsBDL.td`, `RISCVInstrInfoXBDL.td`), PreEmit atomic bundles (`RISCVExpandPseudoPreEmit.cpp`), native `VLEN=256` `bf16` SelectionDAG legalization, and 4-bit bitwise-lattice `RISCVInsertWriteVFPCFGPass`. Strictly gated by `FeatureVendorXBDL*`; zero Tensix/Dayan/SpacemiT/BOSC symbols. |
 
-> **Zero-patch upstream targets**: NVIDIA Hopper `sm_90a` (`NVPTX`), SpacemiT K3 `spacemit-a100` (`RISCV` + upstream `XSMTVDotII`), and BDLv1-mini (`RISCV` inline `.insn`) require **0 patches** above `e2aaada9f561`.
+> **Zero-patch upstream targets**: NVIDIA Hopper `sm_90a` (`NVPTX`) requires **0 patches** above `e2aaada9f561`.
 
-## 3. Four Mandatory Isolation Gates (`check-backend-partition.py` v2)
+## 3. Four Mandatory Isolation Gates (`check-backend-partition.py`)
 
 Before merging any update or completing an upstream rebase, ALL four gates MUST pass:
 
-1. **Zero-Diff Detached Replay Gate**: Applying `git am patches/core/*.patch patches/tenstorrent/*.patch patches/dayan/*.patch` onto detached `e2aaada9f561` MUST produce **zero diff** against `HEAD` across all compiler source trees (`llvm/`, `mlir/`, `clang/`, `lld/`, `cmake/`, `third-party/`).
+1. **Zero-Diff Detached Replay Gate**: Applying `git am patches/core/*.patch patches/tenstorrent/*.patch patches/dayan/*.patch patches/spacemit/*.patch patches/bdl/*.patch` onto detached `e2aaada9f561` MUST produce **zero diff** against `HEAD` across all compiler source trees (`llvm/`, `mlir/`, `clang/`, `lld/`, `cmake/`, `third-party/`).
 2. **Namespace & Subtarget Partition Gate**:
    ```bash
    python3 llvm/utils/trex/check-backend-partition.py \
-     --bosc absent --tensix-stage l2-clean --unified-vendor-series
+     --bdl l2-clean --tensix-stage l2-clean --unified-vendor-series
    ```
    Enforces:
+   - Legacy `BOSC` / `RISCVBOSCAME` middle-end files and symbols are permanently forbidden everywhere;
    - `patches/core/`: zero vendor files or vendor intrinsic symbols;
-   - `patches/tenstorrent/`: zero Dayan (`TX`/`RVT`) or BOSC references, `l2-clean` dual-gen `@llvm.tt.{wh,bh}.*` contract;
-   - `patches/dayan/`: zero Tensix/TT or BOSC references, `static_assert(Requires64BitAlignmentShift < 64)` present;
+   - `patches/tenstorrent/`: zero Dayan, SpacemiT, BDL, or BOSC references, `l2-clean` dual-gen `@llvm.tt.{wh,bh}.*` contract;
+   - `patches/dayan/`: zero Tensix, SpacemiT, BDL, or BOSC references, `static_assert(Requires64BitAlignmentShift < 64)` present;
+   - `patches/spacemit/`: zero Tensix, Dayan, BDL, or BOSC references;
+   - `patches/bdl/`: zero Tensix, Dayan, SpacemiT, or BOSC references, `l2-clean` XBDL thin physical reception contract;
    - `LLVMObjectSupport` (`llvm/lib/Object/CMakeLists.txt`) links **ONLY** `Support` (preserving runtime zero-LLVM isolation).
 3. **Non-Interference Gate**:
-   - Without `+xtttensix*`, Tensix compressed-space words decode as standard RVC or fail; `-mcpu=spacemit-a100` (`XSMTVDotII`) and `nvptx64` (`sm_90a`) codegen outputs remain byte-identical.
-   - Without `+tx* / +ztx*`, Dayan 64-bit RVT instructions fail disassembly.
-4. **Targeted LLVM `lit` Regression Gate**: Run Core (`zaamo`, `fast-ra`, `preserve-iterations`, `call-intrin`), Tensix (`tt-*.ll`, `tensix-*.s`), Dayan (`rvt-*.ll`, `rvt-*.s`), and SpacemiT `XSMT` checks.
+   - Without `+xtttensix*`, Tensix compressed-space words decode as standard RVC or fail; `-mcpu=spacemit-a100` (`XSMTVDotII`), `-mcpu=bdl-v1-mini` (`XBDL`), and `nvptx64` (`sm_90a`) codegen outputs remain strictly isolated by Subtarget feature predicates.
+   - Without `+tx* / +ztx*`, Dayan 64-bit RVT instructions fail disassembly; without `+xbdl*`, XBDL custom encodings fail disassembly/assembly; `+xbdlrvv` with `+zvfbfmin` or `+v` or `+c` fails closed.
+4. **Targeted LLVM `lit` Regression Gate**: Run Core (`atomic-rmw`, `rv64zba`), Tensix (`xtttensix*.s`, `tt-*.ll`), Dayan (`rvt-*.ll`, `rvt-*.s`), SpacemiT (`trex-spacemit-a100-isel.ll`), and BDL (`xbdl-*.s`, `xbdl-*.ll`) checks.
 
 ## 4. Upstream Rebase Policy
 
 When advancing `trex-llvm` to a newer upstream LLVM commit `<NEW_UPSTREAM_SHA>`:
 
 1. **Fetch & Branch**: Create a rebase branch from `<NEW_UPSTREAM_SHA>`.
-2. **Replay Ordered Three-Tier Series**: Apply `patches/core/*.patch`, then `patches/tenstorrent/*.patch`, then `patches/dayan/*.patch` with `git am --3way`.
+2. **Replay Ordered Five-Tier Series**: Apply `patches/core/*.patch`, `patches/tenstorrent/*.patch`, `patches/dayan/*.patch`, `patches/spacemit/*.patch`, and `patches/bdl/*.patch` with `git am --3way`.
    - Drop any hunk upstreamed identically into LLVM and keep each tier strictly within its namespace.
    - Verify `static_assert(Requires64BitAlignmentShift < 64)` holds on the new `RISCVBaseInfo.h`.
 3. **Regenerate Patches & Verify Zero-Diff Replay**:
-   - Export updated `patches/core/`, `patches/tenstorrent/`, and `patches/dayan/` series.
+   - Export updated `patches/core/`, `patches/tenstorrent/`, `patches/dayan/`, `patches/spacemit/`, and `patches/bdl/` series.
    - Verify detached `git am` replay inside `build/.tmp/` (never `/tmp`) has zero diff against `HEAD` compiler sources (`llvm/`, `mlir/`, `clang/`, `lld/`, `cmake/`, `third-party/`).
-   - Because the detached replay worktree only contains replayed upstream + compiler commits (not the tracked `patches/` archive itself), expose the original `patches/{core,tenstorrent,dayan}/` directory inside the detached worktree (e.g., `ln -s "$PWD/patches" "$WORKTREE/patches"` or copy before running) and then run `python3 "$WORKTREE/llvm/utils/trex/check-backend-partition.py" --bosc absent --tensix-stage l2-clean --unified-vendor-series --repo-root "$WORKTREE"`.
+   - Expose the original `patches/` directory inside the detached worktree (e.g., `ln -s "$PWD/patches" "$WORKTREE/patches"`) and run `python3 "$WORKTREE/llvm/utils/trex/check-backend-partition.py" --bdl l2-clean --tensix-stage l2-clean --unified-vendor-series --repo-root "$WORKTREE"`.
 4. **Downstream Coordination**:
-   - Bump `third_party/llvm-project` and `third_party/source-lock.json` in `trex-core`, rebuild `TReX::CompilerLLVM` + `TReX::LLD` once, republish `compiler_sdk_identity_sha256`, and revalidate downstream `DirectCoreLLVM` plugins (`trex-nvgpu`, `trex-tenstorrent`, `trex-dayan`, `trex-spacemit`) and `ExternalTrexBc` (`demo_backend_plugin`).
+   - Bump `third_party/llvm-project` and `third_party/source-lock.json` in `trex-core`, rebuild `TReX::CompilerLLVM` + `TReX::LLD` once, republish `compiler_sdk_identity_sha256`, and revalidate downstream `DirectCoreLLVM` plugins (`trex-nvgpu`, `trex-tenstorrent`, `trex-dayan`, `trex-spacemit`, `trex-bdl`) and `ExternalTrexBc` (`demo_backend_plugin`).

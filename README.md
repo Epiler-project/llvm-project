@@ -11,26 +11,28 @@
 
 > **Codegen Boundary**: All LLVM 24 backends share this single unified `trex-llvm` tree via `DirectCoreLLVM` (Architecture A, eliminating duplicate per-backend `vendor-llvm` builds and `DSO 2` wheels). `trex-core` permanently preserves zero-LLVM `trexbc` (Architecture B) for C++20 / CUDA / OpenCL / Metal source backends and non-LLVM or incompatible-version external toolchains.
 
-## Provenance & Unified Three-Tier Patch Stack
+## Provenance & Unified Five-Tier Patch Stack
 
 All compiler changes above the pinned upstream LLVM 24 base (`e2aaada9f5611e3a92b26145127afa7e32e1b1c9`) are recorded as a strictly ordered, namespace-isolated `git format-patch` stack under [`patches/`](patches/maintenance.md):
 
 | Patch Tier | Files | Scope & Isolation Boundary |
 | :--- | :--- | :--- |
-| **`patches/core/`** | `0001..0004` | CMake/TableGen depfile recovery (`0001`), runtime-only `LLVMObjectSupport` split + `check-backend-partition.py` (`0002`), `PreserveIterations` / `RegAllocFast` `BUNDLE` / RISC-V `Zaamo` / minimal MLIR hooks (`0003`), and unified partition gate v2 (`0004`). **Zero vendor intrinsics.** |
+| **`patches/core/`** | `0001..0004` | CMake/TableGen depfile recovery (`0001`), runtime-only `LLVMObjectSupport` split + `check-backend-partition.py` (`0002`), `PreserveIterations` / `RegAllocFast` `BUNDLE` / RISC-V `Zaamo` / minimal MLIR hooks (`0003`), and unified five-tier partition gate (`0004`, `--bdl {absent,l2-clean}`). **Zero vendor intrinsics.** |
 | **`patches/tenstorrent/`** | `0101..0106` | Tenstorrent Wormhole B0 (`+xtttensixwh`) & Blackhole (`+xtttensixbh`) RISC-V MC/disassembler, dual-gen `@llvm.tt.{wh,bh}.*` (`IntrinsicsTT.td`), bound lowering, structured replay, and hazard verifier. |
 | **`patches/dayan/`** | `0201..0202` | OpenDayan `RVTNG v2` (`+tx*`/`+ztx*`) 64-bit RISC-V MC/disassembler/Clang builtins, `IntrinsicsRISCVTX.td`, `RISCVInstrRVT.td`, and 8-byte alignment `TSFlags` (`static_assert(Requires64BitAlignmentShift < 64)`). |
-| **Upstream Zero-Patch Targets** | `0` patches | NVIDIA Hopper `sm_90a` (`NVPTX`), SpacemiT K3 `spacemit-a100` (`RISCV` + `XSMTVDotII`), and BDLv1-mini (`RISCV` inline `.insn`) use upstream LLVM 24 directly. |
+| **`patches/spacemit/`** | `0401` | SpacemiT K3 `spacemit-a100` scheduling model and typed `XSMT` (`@llvm.riscv.smt.*`) intrinsics + ISel. |
+| **`patches/bdl/`** | `0301..0302` | BDLv1-mini (`-mcpu=bdl-v1-mini`, `+xbdldma/+xbdlevt/+xbdlztt/+xbdlrvv`) D1–D6 MC/disassembler/intrinsics (`IntrinsicsRISCVXBDL.td`, `RISCVInstrInfoXBDL.td`), PreEmit atomic bundle expansion, native `VLEN=256` `bf16` SelectionDAG legalization, and 4-bit bitwise-lattice `RISCVInsertWriteVFPCFGPass`. |
+| **Upstream Zero-Patch Targets** | `0` patches | NVIDIA Hopper `sm_90a` (`NVPTX`) uses upstream LLVM 24 directly. |
 
 ## Isolation & Verification Gates
 
 Every update to `trex-llvm` must pass the automated partition and replay checks (keep all temporary directories inside `build/.tmp/`, never `/tmp`):
 
 ```bash
-# 1. Verify three-tier namespace isolation, l2-clean Tensix invariants, BOSC absence,
+# 1. Verify five-tier namespace isolation, l2-clean BDL & Tensix invariants, legacy BOSC absence,
 #    TSFlags 64-bit static_assert, and runtime-only LLVMObjectSupport linkage
 python3 llvm/utils/trex/check-backend-partition.py \
-  --bosc absent --tensix-stage l2-clean --unified-vendor-series
+  --bdl l2-clean --tensix-stage l2-clean --unified-vendor-series
 ```
 
 Full zero-diff detached `git am` replay instructions and upstream rebase policies are documented in [`patches/maintenance.md`](patches/maintenance.md).

@@ -1,0 +1,1068 @@
+From 4ef5c05afe62b37b8722dc62eed5b05408677bed Mon Sep 17 00:00:00 2001
+From: Shihao Gao <1574987177@qq.com>
+Date: Sun, 27 Dec 2026 16:30:25 +0000
+Subject: [PATCH] feat(riscv,spacemit): add SpacemiT A100 scheduling, XSMT intrinsics, and partition gate rules
+
+---
+ llvm/include/llvm/IR/IntrinsicsRISCV.td            |  17 ++
+ llvm/include/llvm/IR/IntrinsicsRISCVXSpacemiT.td   |  81 +++++++
+ llvm/lib/Target/RISCV/RISCV.td                     |   1 +
+ llvm/lib/Target/RISCV/RISCVInstrInfo.td            |  19 ++
+ llvm/lib/Target/RISCV/RISCVInstrInfoA.td           |   4 +
+ llvm/lib/Target/RISCV/RISCVInstrInfoXSpacemiT.td   | 249 +++++++++++++++++++--
+ llvm/lib/Target/RISCV/RISCVInstrInfoZa.td          |   5 +-
+ llvm/lib/Target/RISCV/RISCVInstrInfoZicbo.td       |   6 +
+ llvm/lib/Target/RISCV/RISCVProcessors.td           |   2 +-
+ llvm/lib/Target/RISCV/RISCVRegisterInfo.td         |   6 +
+ llvm/lib/Target/RISCV/RISCVSchedSpacemitA100.td    |  88 ++++++++
+ llvm/lib/Target/RISCV/RISCVSchedSpacemitX60.td     | 112 +++++----
+ llvm/lib/Target/RISCV/RISCVTargetParserDef.td      |   1 +
+ llvm/test/CodeGen/RISCV/trex-spacemit-a100-isel.ll | 207 +++++++++++++++++
+ 14 files changed, 734 insertions(+), 64 deletions(-)
+
+diff --git a/llvm/include/llvm/IR/IntrinsicsRISCV.td b/llvm/include/llvm/IR/IntrinsicsRISCV.td
+index 7f1245fbbd72..cfbb09ddfa67 100644
+--- a/llvm/include/llvm/IR/IntrinsicsRISCV.td
++++ b/llvm/include/llvm/IR/IntrinsicsRISCV.td
+@@ -144,6 +144,22 @@ let TargetPrefix = "riscv" in {
+                                        ImmArg<ArgIndex<0>>,
+                                        ImmArg<ArgIndex<1>>]>;
+ 
++  // Standard RVA23 system/cache/sync intrinsics (Zicbom, Zawrs, Zalrsc, explicit I/O fence).
++  // Use `Intrinsic` (not `DefaultAttrsIntrinsic`) with conservative memory + side-effect
++  // semantics so `-O3` never assumes `nosync`/`willreturn`, never deletes/hoists `lr.d`
++  // reservations, never DSEs stores preceding `cbo.clean`/`cbo.flush`, and never reorders
++  // memory ops across `fence`/`wrs.*`.
++  def int_riscv_zicbom_clean : Intrinsic<[], [llvm_ptr_ty], [IntrHasSideEffects]>;
++  def int_riscv_zicbom_flush : Intrinsic<[], [llvm_ptr_ty], [IntrHasSideEffects]>;
++  def int_riscv_zicbom_inval : Intrinsic<[], [llvm_ptr_ty], [IntrHasSideEffects]>;
++  def int_riscv_wrs_sto      : Intrinsic<[], [], [IntrHasSideEffects]>;
++  def int_riscv_wrs_nto      : Intrinsic<[], [], [IntrHasSideEffects]>;
++  def int_riscv_lr_d         : Intrinsic<[llvm_i64_ty], [llvm_ptr_ty], [IntrHasSideEffects]>;
++  def int_riscv_fence        : Intrinsic<[], [llvm_i32_ty, llvm_i32_ty],
++                                         [IntrHasSideEffects,
++                                          ImmArg<ArgIndex<0>>,
++                                          ImmArg<ArgIndex<1>>]>;
++
+   // For unit stride mask load
+   // Input: (pointer, vl)
+   class RISCVUSMLoad
+@@ -2534,3 +2550,4 @@ include "llvm/IR/IntrinsicsRISCVXCV.td"
+ include "llvm/IR/IntrinsicsRISCVXAndes.td"
+ include "llvm/IR/IntrinsicsRISCVXMIPS.td"
+ include "llvm/IR/IntrinsicsRISCVTX.td"
++include "llvm/IR/IntrinsicsRISCVXSpacemiT.td"
+diff --git a/llvm/include/llvm/IR/IntrinsicsRISCVXSpacemiT.td b/llvm/include/llvm/IR/IntrinsicsRISCVXSpacemiT.td
+new file mode 100644
+index 000000000000..7c45360977a9
+--- /dev/null
++++ b/llvm/include/llvm/IR/IntrinsicsRISCVXSpacemiT.td
+@@ -0,0 +1,81 @@
++//===- IntrinsicsRISCVXSpacemiT.td - SpacemiT XSMTVDotII ---*- tablegen -*-===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++//
++// This file defines the SpacemiT K3 A100 XSMTVDotII (IME 2.0) target intrinsics
++// (`@llvm.riscv.smt.*`) operating on VLEN=1024 scalable vectors.
++//
++//===----------------------------------------------------------------------===//
++
++let TargetPrefix = "riscv" in {
++  // FP16/BF16 widening outer-product dot accumulate (`smt.vfwmadot`, `smt.vfwmadot1..3`).
++  // Operates under e16, m1 (VLMAX) with VRM2 FP32 accumulator (`nxv4f32`).
++  def int_riscv_smt_vfwmadot :
++      Intrinsic<[LLVMType<nxv4f32>],
++                [LLVMType<nxv4f32>, LLVMType<nxv4f16>, LLVMType<nxv4f16>],
++                [IntrNoMem]>;
++  foreach Slide = ["1", "2", "3"] in
++    def int_riscv_smt_vfwmadot # Slide :
++        Intrinsic<[LLVMType<nxv4f32>],
++                  [LLVMType<nxv4f32>, LLVMType<nxv8f16>, LLVMType<nxv4f16>],
++                  [IntrNoMem]>;
++
++  // Integer widening dot accumulate (`smt.vmadot[u|su|us]`, i8=3 or i4=2) under e8, m1.
++  foreach Suffix = ["", "u", "su", "us"] in {
++    def int_riscv_smt_vmadot # Suffix :
++        Intrinsic<[LLVMType<nxv4i32>],
++                  [LLVMType<nxv4i32>, LLVMType<nxv8i8>, LLVMType<nxv8i8>, llvm_i32_ty],
++                  [IntrNoMem, ImmArg<ArgIndex<3>>]>;
++
++    // Sliding-window integer dot accumulate (`smt.vmadot{1,2,3}[u|su|us]`, strictly i8-only).
++    foreach Slide = ["1", "2", "3"] in
++      def int_riscv_smt_vmadot # Slide # Suffix :
++          Intrinsic<[LLVMType<nxv4i32>],
++                    [LLVMType<nxv4i32>, LLVMType<nxv16i8>, LLVMType<nxv8i8>],
++                    [IntrNoMem]>;
++
++    // Sparse 4:2 integer dot accumulate (`smt.vmadot[u|su|us].sp`, arg4=imm2, arg5=dtype).
++    // Hardware constrains i4 to imm2 in {0, 1}, i8 to imm2 in {0..3}.
++    def int_riscv_smt_vmadot # Suffix # _sp :
++        Intrinsic<[LLVMType<nxv4i32>],
++                  [LLVMType<nxv4i32>, LLVMType<nxv16i8>, LLVMType<nxv8i8>,
++                   LLVMType<nxv8i8>, llvm_i32_ty, llvm_i32_ty],
++                  [IntrNoMem, ImmArg<ArgIndex<4>>, ImmArg<ArgIndex<5>>]>;
++
++    // Half-precision quantized integer dot accumulate (`smt.vmadot[u|su|us].hp`, arg4=imm3, arg5=dtype).
++    // Operates under e8, m1 with single-VR destination and v0/v1 scale register.
++    def int_riscv_smt_vmadot # Suffix # _hp :
++        Intrinsic<[LLVMType<nxv4f16>],
++                  [LLVMType<nxv4f16>, LLVMType<nxv8i8>, LLVMType<nxv8i8>,
++                   LLVMType<nxv8i8>, llvm_i32_ty, llvm_i32_ty],
++                  [IntrNoMem, ImmArg<ArgIndex<4>>, ImmArg<ArgIndex<5>>]>;
++  }
++
++  // IME 2.0 layout pack/unpack instructions (`smt.vpack.vv`, `smt.vupack.vv`) under e8/e16/e32/e64, m1.
++  // Overload type is the VRM2 result (`nxv16i8` / `nxv8i16` / `nxv4i32` / `nxv2i64`).
++  foreach Op = ["vpack", "vupack"] in
++    def int_riscv_smt_ # Op :
++        Intrinsic<[llvm_anyvector_ty],
++                  [LLVMOneNthElementsVectorType<0, 2>,
++                   LLVMOneNthElementsVectorType<0, 2>, llvm_i32_ty],
++                  [IntrNoMem, ImmArg<ArgIndex<2>>]>;
++
++  // Narrowing pack instructions (`smt.vnpack.vv`, `smt.vnspack.vv`).
++  // Overload type is the input (`nxv4i16` / `nxv2i32` / `nxv1i64`).
++  foreach Op = ["vnpack", "vnspack"] in
++    def int_riscv_smt_ # Op :
++        Intrinsic<[LLVMSubdivide2VectorType<0>],
++                  [llvm_anyvector_ty, LLVMMatchType<0>, llvm_i32_ty],
++                  [IntrNoMem, ImmArg<ArgIndex<2>>]>;
++
++  // 4-bit narrowing pack instructions (`smt.vnpack4.vv`, `smt.vnspack4.vv`) under e8, m1.
++  foreach Op = ["vnpack4", "vnspack4"] in
++    def int_riscv_smt_ # Op :
++        Intrinsic<[LLVMType<nxv8i8>],
++                  [LLVMType<nxv8i8>, LLVMType<nxv8i8>, llvm_i32_ty],
++                  [IntrNoMem, ImmArg<ArgIndex<2>>]>;
++} // TargetPrefix = "riscv"
+diff --git a/llvm/lib/Target/RISCV/RISCV.td b/llvm/lib/Target/RISCV/RISCV.td
+index d6e181a17fcc..80f8ce9c89a2 100644
+--- a/llvm/lib/Target/RISCV/RISCV.td
++++ b/llvm/lib/Target/RISCV/RISCV.td
+@@ -62,6 +62,7 @@ include "RISCVSchedSiFiveP500.td"
+ include "RISCVSchedSiFiveP600.td"
+ include "RISCVSchedSiFiveP800.td"
+ include "RISCVSchedSpacemitX60.td"
++include "RISCVSchedSpacemitA100.td"
+ include "RISCVSchedSpacemitX100.td"
+ include "RISCVSchedSyntacoreSCR1.td"
+ include "RISCVSchedSyntacoreSCR345.td"
+diff --git a/llvm/lib/Target/RISCV/RISCVInstrInfo.td b/llvm/lib/Target/RISCV/RISCVInstrInfo.td
+index 835d1c89c5d7..7bb791854346 100644
+--- a/llvm/lib/Target/RISCV/RISCVInstrInfo.td
++++ b/llvm/lib/Target/RISCV/RISCVInstrInfo.td
+@@ -986,6 +986,25 @@ def UNIMP : RVInstI<0b001, OPC_SYSTEM, (outs), (ins), "unimp", "">,
+ 
+ } // hasSideEffects = 1, mayLoad = 0, mayStore = 0
+ 
++let isCodeGenOnly = 1, hasSideEffects = 1, mayLoad = 1, mayStore = 1 in
++def FENCE_INTR : RVInstI<0b000, OPC_MISC_MEM, (outs),
++                         (ins fencearg:$pred, fencearg:$succ),
++                         "fence", "$pred, $succ">, Sched<[]> {
++  bits<4> pred;
++  bits<4> succ;
++
++  let rs1 = 0;
++  let rd = 0;
++  let imm12 = {0b0000,pred,succ};
++}
++
++def fence_imm32 : TImmLeaf<i32, [{ return isUInt<4>(Imm); }]>;
++def fence_imm32_to_xlen : SDNodeXForm<timm, [{
++  return CurDAG->getTargetConstant(N->getZExtValue(), SDLoc(N), Subtarget->getXLenVT());
++}]>;
++def : Pat<(int_riscv_fence fence_imm32:$pred, fence_imm32:$succ),
++          (FENCE_INTR (fence_imm32_to_xlen $pred), (fence_imm32_to_xlen $succ))>;
++
+ def CSRRW : CSR_ir<0b001, "csrrw">;
+ def CSRRS : CSR_ir<0b010, "csrrs">;
+ def CSRRC : CSR_ir<0b011, "csrrc">;
+diff --git a/llvm/lib/Target/RISCV/RISCVInstrInfoA.td b/llvm/lib/Target/RISCV/RISCVInstrInfoA.td
+index cec6f0e6f6c0..cac120a230ea 100644
+--- a/llvm/lib/Target/RISCV/RISCVInstrInfoA.td
++++ b/llvm/lib/Target/RISCV/RISCVInstrInfoA.td
+@@ -99,6 +99,10 @@ let Predicates = [HasStdExtZalrsc, IsRV64] in {
+ defm LR_D       : LR_r_aq_rl<0b011, "lr.d">, Sched<[WriteAtomicLDD, ReadAtomicLDD]>;
+ defm SC_D       : SC_r_aq_rl<0b011, "sc.d">,
+                   Sched<[WriteAtomicSTD, ReadAtomicSTD, ReadAtomicSTD]>;
++
++let isCodeGenOnly = 1, hasSideEffects = 1, mayLoad = 1, mayStore = 1 in
++def LR_D_INTR   : LR_r<0, 0, 0b011, "lr.d">, Sched<[WriteAtomicLDD, ReadAtomicLDD]>;
++def : Pat<(i64 (int_riscv_lr_d GPR:$rs1)), (LR_D_INTR GPR:$rs1)>;
+ } // Predicates = [HasStdExtZalrsc, IsRV64]
+ 
+ let Predicates = [HasStdExtZaamo, IsRV64] in {
+diff --git a/llvm/lib/Target/RISCV/RISCVInstrInfoXSpacemiT.td b/llvm/lib/Target/RISCV/RISCVInstrInfoXSpacemiT.td
+index 375ce3d83d4f..eb312e9c3042 100644
+--- a/llvm/lib/Target/RISCV/RISCVInstrInfoXSpacemiT.td
++++ b/llvm/lib/Target/RISCV/RISCVInstrInfoXSpacemiT.td
+@@ -62,27 +62,31 @@ let DecoderNamespace = "XSMT" in {
+                  (ins VR:$vs1, VR:$vs2, uimm2:$imm2), opcodestr,
+                  "$vd, $vs1, $vs2, $imm2">, Sched<[]>;
+ 
+-  let Predicates = [HasVendorXSMTVDotII, IsRV64], ElementsDependOn = EltDepsNone in {
++  let Predicates = [HasVendorXSMTVDotII, IsRV64], ElementsDependOn = EltDepsNone,
++      ReadsPastVL = 1 in {
+     let VS1VS2Constraint = WidenV in {
+-      // Base VMADOT II instructions
+-      // Support smt.vmadot/smt.vmadotu/smt.vmadotus/smt.vmadotsu
+-      foreach a = VTypeEncodes in
+-        def SMT_VMADOT#!toupper(a.Name)#"vtype" :
+-            SMTVMADotII<a.Encoding, "smt.vmadot"#a.Name>, Sched<[]>;
+-
+-      // VMADOT Slide
+-      foreach a = SlideEncodes in
+-        foreach b = VTypeEncodes in
+-          def SMT_VMADOT#!toupper(a.Name)#!toupper(b.Name)#"vtype":
+-              SMTVMADotSlideII<a.Encoding, b.Encoding, "smt.vmadot"#a.Name#b.Name>, Sched<[]>;
+-
+-      // Support smt.vmadot.sp/smt.vmadotu.sp/smt.vmadotus.sp/smt.vmadotsu.sp
+-      foreach a = VTypeEncodes in
+-        def SMT_VMADOT#!toupper(a.Name)#_SP :
+-            SMTVMADOTSP<a.Encoding, "smt.vmadot"#a.Name#".sp",
+-                        "$vd, $vs1, $vs2, $vmask, $imm2$vtype">, Sched<[]>;
++      let DestEEW = EEWSEWx4 in {
++        // Base VMADOT II instructions
++        // Support smt.vmadot/smt.vmadotu/smt.vmadotus/smt.vmadotsu
++        foreach a = VTypeEncodes in
++          def SMT_VMADOT#!toupper(a.Name)#"vtype" :
++              SMTVMADotII<a.Encoding, "smt.vmadot"#a.Name>, Sched<[]>;
++
++        // VMADOT Slide
++        foreach a = SlideEncodes in
++          foreach b = VTypeEncodes in
++            def SMT_VMADOT#!toupper(a.Name)#!toupper(b.Name)#"vtype":
++                SMTVMADotSlideII<a.Encoding, b.Encoding, "smt.vmadot"#a.Name#b.Name>, Sched<[]>;
++
++        // Support smt.vmadot.sp/smt.vmadotu.sp/smt.vmadotus.sp/smt.vmadotsu.sp
++        foreach a = VTypeEncodes in
++          def SMT_VMADOT#!toupper(a.Name)#_SP :
++              SMTVMADOTSP<a.Encoding, "smt.vmadot"#a.Name#".sp",
++                          "$vd, $vs1, $vs2, $vmask, $imm2$vtype">, Sched<[]>;
++      }
+ 
+       // Support smt.vmadot.hp/smt.vmadotu.hp/smt.vmadotus.hp/smt.vmadotsu.hp
++      let DestEEW = EEWSEWx2 in
+       foreach c = HPEncodes in
+         def SMT_VMADOT#!toupper(c.Name)#_HP :
+             SMTVMADOTHP<c.Encoding, "smt.vmadot"#c.Name#".hp",
+@@ -109,3 +113,212 @@ let DecoderNamespace = "XSMT" in {
+     }
+   }
+ } // DecoderNamespace = "XSMT"
++
++//===----------------------------------------------------------------------===//
++// XSMTVDotII (SpacemiT A100 IME 2.0) RISCVVPseudo & Native ISel Patterns
++//
++// All pseudos set VLMul = 0 (mandatory LMUL = 1), HasVLOp = 1, HasSEWOp = 1,
++// ReadsPastVL = 1, and exact SEW matching both operand loads and hardware:
++//   - SMT_VFWMADOT*: sew = 4 (e16, m1) -> coalesces with vle16.v (0 in-loop vsetvli)
++//   - SMT_VMADOT* / _SP / _HP: sew = 3 (e8, m1) -> coalesces with vle8.v
++//   - SMT_VPACK/VUPACK/VNPACK*: exact element SEW for B37 compliance
++//===----------------------------------------------------------------------===//
++
++def smt_uimm3 : RISCVOp<i32>, TImmLeaf<i32, [{ return isUInt<3>(Imm); }]> {
++  let OperandType = "OPERAND_UIMM3";
++}
++def smt_uimm2 : RISCVOp<i32>, TImmLeaf<i32, [{ return isUInt<2>(Imm); }]> {
++  let OperandType = "OPERAND_UIMM2";
++}
++def smt_uimm1 : RISCVOp<i32>, TImmLeaf<i32, [{ return isUInt<1>(Imm); }]> {
++  let OperandType = "OPERAND_UIMM1";
++}
++
++class SMTDotPseudo<Instruction Base, bit IsInteger, bit IsSlide = 0>
++    : RISCVVPseudo<(outs VRM2:$vd_wb),
++                   !if(IsInteger,
++                       !if(IsSlide,
++                           (ins VRM2:$vd, VRM2:$vs1, VR:$vs2, SMT_I8:$vtype,
++                                AVL:$vl, sew:$sew, vec_policy:$policy),
++                           (ins VRM2:$vd, VR:$vs1, VR:$vs2, SMT_INT:$vtype,
++                                AVL:$vl, sew:$sew, vec_policy:$policy)),
++                       !if(IsSlide,
++                           (ins VRM2:$vd, VRM2:$vs1, VR:$vs2,
++                                AVL:$vl, sew:$sew, vec_policy:$policy),
++                           (ins VRM2:$vd, VR:$vs1, VR:$vs2,
++                                AVL:$vl, sew:$sew, vec_policy:$policy)))> {
++  let BaseInstr = Base;
++  let VLMul = 0; // LMUL=1 is mandatory even though vd occupies a VRM2 pair.
++  let HasVLOp = 1;
++  let HasSEWOp = 1;
++  let HasVecPolicyOp = 1;
++  let ReadsPastVL = 1;
++  let Uses = [VL, VTYPE];
++  let Constraints = "@earlyclobber $vd_wb, $vd = $vd_wb";
++  let hasSideEffects = 0;
++  let mayLoad = 0;
++  let mayStore = 0;
++}
++
++// Keep $vd, $vs1, and $vs2 disjoint from {v0, v1} while $vmask is in {v0, v1}
++// so DiffWithMaskConstraint ($vmask != $vd, $vs1, $vs2) holds by construction.
++class SMTParamDotPseudo<Instruction Base, bit IsHP>
++    : RISCVVPseudo<!if(IsHP, (outs ZZZ_VRSMTNoV0V1:$vd_wb), (outs VRM2NoV0:$vd_wb)),
++                   !if(IsHP,
++                       (ins ZZZ_VRSMTNoV0V1:$vd, ZZZ_VRSMTNoV0V1:$vs1,
++                            ZZZ_VRSMTNoV0V1:$vs2, ZZZ_VRSMTV0V1:$vmask,
++                            smt_uimm3:$imm, SMT_INT:$vtype,
++                            AVL:$vl, sew:$sew, vec_policy:$policy),
++                       (ins VRM2NoV0:$vd, VRM2NoV0:$vs1,
++                            ZZZ_VRSMTNoV0V1:$vs2, ZZZ_VRSMTV0V1:$vmask,
++                            smt_uimm2:$imm, SMT_INT:$vtype,
++                            AVL:$vl, sew:$sew, vec_policy:$policy))> {
++  let BaseInstr = Base;
++  let VLMul = 0;
++  let HasVLOp = 1;
++  let HasSEWOp = 1;
++  let HasVecPolicyOp = 1;
++  let ReadsPastVL = 1;
++  let Uses = [VL, VTYPE];
++  let Constraints = "@earlyclobber $vd_wb, $vd = $vd_wb";
++  let hasSideEffects = 0;
++  let mayLoad = 0;
++  let mayStore = 0;
++}
++
++class SMTPackPseudo<Instruction Base, bit Wide>
++    : RISCVVPseudo<!if(Wide, (outs VRM2:$vd), (outs VR:$vd)),
++                   (ins VR:$vs1, VR:$vs2, smt_uimm2:$imm2,
++                        AVL:$vl, sew:$sew)> {
++  let BaseInstr = Base;
++  let VLMul = 0;
++  let HasVLOp = 1;
++  let HasSEWOp = 1;
++  let ReadsPastVL = 1;
++  let Uses = [VL, VTYPE];
++  let Constraints = "@earlyclobber $vd";
++  let hasSideEffects = 0;
++  let mayLoad = 0;
++  let mayStore = 0;
++}
++
++let Predicates = [HasVendorXSMTVDotII, IsRV64] in {
++  foreach Op = ["VPACK", "VUPACK", "VNPACK", "VNSPACK", "VNPACK4", "VNSPACK4"] in
++    def "PseudoSMT_" # Op # "_VV_M1" :
++        SMTPackPseudo<!cast<Instruction>("SMT_" # Op # "_VV"),
++                      !or(!eq(Op, "VPACK"), !eq(Op, "VUPACK"))>;
++
++  foreach Op = ["vpack", "vupack"] in {
++    foreach T = [nxv8i8, nxv4i16, nxv2i32, nxv1i64] in {
++      defvar WideT = !cast<ValueType>("nxv" # !mul(T.nElem, 2) # "i" #
++                                      T.ElementType.Size);
++      def : Pat<(WideT (!cast<Intrinsic>("int_riscv_smt_" # Op)
++                        T:$vs1, T:$vs2, smt_uimm2:$imm2)),
++                (!cast<Instruction>("PseudoSMT_" # !toupper(Op) # "_VV_M1")
++                    VR:$vs1, VR:$vs2, smt_uimm2:$imm2,
++                    (XLenVT -1), (XLenVT !logtwo(T.ElementType.Size)))>;
++    }
++  }
++  foreach Op = ["vnpack", "vnspack"] in {
++    foreach T = [nxv8i8, nxv4i16, nxv2i32] in {
++      defvar NarrowInT = !cast<ValueType>("nxv" # !srl(T.nElem, 1) # "i" #
++                                          !mul(T.ElementType.Size, 2));
++      def : Pat<(T (!cast<Intrinsic>("int_riscv_smt_" # Op)
++                    NarrowInT:$vs1, NarrowInT:$vs2, smt_uimm2:$imm2)),
++                (!cast<Instruction>("PseudoSMT_" # !toupper(Op) # "_VV_M1")
++                    VR:$vs1, VR:$vs2, smt_uimm2:$imm2,
++                    (XLenVT -1), (XLenVT !logtwo(T.ElementType.Size)))>;
++    }
++  }
++  foreach Op = ["vnpack4", "vnspack4"] in
++    def : Pat<(!cast<Intrinsic>("int_riscv_smt_" # Op)
++                nxv8i8:$vs1, nxv8i8:$vs2, smt_uimm2:$imm2),
++              (!cast<Instruction>("PseudoSMT_" # !toupper(Op) # "_VV_M1")
++                  VR:$vs1, VR:$vs2, smt_uimm2:$imm2,
++                  (XLenVT -1), (XLenVT 3))>;
++
++  foreach Suffix = ["", "u", "su", "us"] in {
++    defvar HPReal = !cast<Instruction>("SMT_VMADOT" # !toupper(Suffix) # "_HP");
++    defvar SPReal = !cast<Instruction>("SMT_VMADOT" # !toupper(Suffix) # "_SP");
++    defvar HPIntr = !cast<Intrinsic>("int_riscv_smt_vmadot" # Suffix # "_hp");
++    defvar SPIntr = !cast<Intrinsic>("int_riscv_smt_vmadot" # Suffix # "_sp");
++
++    def "PseudoSMT_VMADOT" # !toupper(Suffix) # "_HP_M1" :
++        SMTParamDotPseudo<HPReal, 1>;
++    def "PseudoSMT_VMADOT" # !toupper(Suffix) # "_SP_M1" :
++        SMTParamDotPseudo<SPReal, 0>;
++
++    // HP: e8 (sew=3), i8 (dtype=3) or i4 (dtype=2), imm3 in 0..7, policy=3 (ta,ma).
++    def : Pat<(nxv4f16 (HPIntr nxv4f16:$vd, nxv8i8:$vs1, nxv8i8:$vs2,
++                               nxv8i8:$vmask, smt_uimm3:$imm, (i32 3))),
++              (!cast<Instruction>("PseudoSMT_VMADOT" # !toupper(Suffix) # "_HP_M1")
++                  ZZZ_VRSMTNoV0V1:$vd, ZZZ_VRSMTNoV0V1:$vs1,
++                  ZZZ_VRSMTNoV0V1:$vs2, ZZZ_VRSMTV0V1:$vmask,
++                  smt_uimm3:$imm, (XLenVT 3), (XLenVT -1), (XLenVT 3), (XLenVT 3))>;
++    def : Pat<(nxv4f16 (HPIntr nxv4f16:$vd, nxv8i8:$vs1, nxv8i8:$vs2,
++                               nxv8i8:$vmask, smt_uimm3:$imm, (i32 2))),
++              (!cast<Instruction>("PseudoSMT_VMADOT" # !toupper(Suffix) # "_HP_M1")
++                  ZZZ_VRSMTNoV0V1:$vd, ZZZ_VRSMTNoV0V1:$vs1,
++                  ZZZ_VRSMTNoV0V1:$vs2, ZZZ_VRSMTV0V1:$vmask,
++                  smt_uimm3:$imm, (XLenVT 2), (XLenVT -1), (XLenVT 3), (XLenVT 3))>;
++
++    // SP: e8 (sew=3); i8 allows imm2 in 0..3, i4 strictly constrains imm2 in 0..1.
++    def : Pat<(nxv4i32 (SPIntr nxv4i32:$vd, nxv16i8:$vs1, nxv8i8:$vs2,
++                               nxv8i8:$vmask, smt_uimm2:$imm, (i32 3))),
++              (!cast<Instruction>("PseudoSMT_VMADOT" # !toupper(Suffix) # "_SP_M1")
++                  VRM2NoV0:$vd, VRM2NoV0:$vs1, ZZZ_VRSMTNoV0V1:$vs2,
++                  ZZZ_VRSMTV0V1:$vmask, smt_uimm2:$imm, (XLenVT 3),
++                  (XLenVT -1), (XLenVT 3), (XLenVT 3))>;
++    def : Pat<(nxv4i32 (SPIntr nxv4i32:$vd, nxv16i8:$vs1, nxv8i8:$vs2,
++                               nxv8i8:$vmask, smt_uimm1:$imm, (i32 2))),
++              (!cast<Instruction>("PseudoSMT_VMADOT" # !toupper(Suffix) # "_SP_M1")
++                  VRM2NoV0:$vd, VRM2NoV0:$vs1, ZZZ_VRSMTNoV0V1:$vs2,
++                  ZZZ_VRSMTV0V1:$vmask, smt_uimm1:$imm, (XLenVT 2),
++                  (XLenVT -1), (XLenVT 3), (XLenVT 3))>;
++
++    // Base integer VMADOT: e8 (sew=3), i8 (dtype=3) or i4 (dtype=2).
++    defvar Real = !cast<Instruction>("SMT_VMADOT" # !toupper(Suffix) # "vtype");
++    defvar Intr = !cast<Intrinsic>("int_riscv_smt_vmadot" # Suffix);
++    def "PseudoSMT_VMADOT" # !toupper(Suffix) # "_M1" :
++        SMTDotPseudo<Real, 1, 0>;
++    def : Pat<(nxv4i32 (Intr nxv4i32:$vd, nxv8i8:$vs1, nxv8i8:$vs2, (i32 3))),
++              (!cast<Instruction>("PseudoSMT_VMADOT" # !toupper(Suffix) # "_M1")
++                  VRM2:$vd, VR:$vs1, VR:$vs2,
++                  (XLenVT 3), (XLenVT -1), (XLenVT 3), (XLenVT 3))>;
++    def : Pat<(nxv4i32 (Intr nxv4i32:$vd, nxv8i8:$vs1, nxv8i8:$vs2, (i32 2))),
++              (!cast<Instruction>("PseudoSMT_VMADOT" # !toupper(Suffix) # "_M1")
++                  VRM2:$vd, VR:$vs1, VR:$vs2,
++                  (XLenVT 2), (XLenVT -1), (XLenVT 3), (XLenVT 3))>;
++
++    // Slide 1..3 integer VMADOT: strictly i8 (dtype=3), e8 (sew=3), VRM2:$vs1.
++    foreach Slide = ["1", "2", "3"] in {
++      defvar SlideReal =
++          !cast<Instruction>("SMT_VMADOT" # Slide # !toupper(Suffix) # "vtype");
++      defvar SlideIntr =
++          !cast<Intrinsic>("int_riscv_smt_vmadot" # Slide # Suffix);
++      def "PseudoSMT_VMADOT" # Slide # !toupper(Suffix) # "_M1" :
++          SMTDotPseudo<SlideReal, 1, 1>;
++      def : Pat<(nxv4i32 (SlideIntr nxv4i32:$vd, nxv16i8:$vs1, nxv8i8:$vs2)),
++                (!cast<Instruction>("PseudoSMT_VMADOT" # Slide # !toupper(Suffix) # "_M1")
++                    VRM2:$vd, VRM2:$vs1, VR:$vs2,
++                    (XLenVT 3), (XLenVT -1), (XLenVT 3), (XLenVT 3))>;
++    }
++  }
++
++  // FP16/BF16 VFWMADOT & slide 1..3: e16 (sew=4), policy=3 (ta,ma) so vle16.v shares one vsetvli.
++  def PseudoSMT_VFWMADOT_M1 : SMTDotPseudo<SMT_VFWMADOT, 0, 0>;
++  def : Pat<(nxv4f32 (int_riscv_smt_vfwmadot
++                      nxv4f32:$vd, nxv4f16:$vs1, nxv4f16:$vs2)),
++            (PseudoSMT_VFWMADOT_M1 VRM2:$vd, VR:$vs1, VR:$vs2,
++                                   (XLenVT -1), (XLenVT 4), (XLenVT 3))>;
++
++  foreach Slide = ["1", "2", "3"] in {
++    def "PseudoSMT_VFWMADOT" # Slide # "_M1" :
++        SMTDotPseudo<!cast<Instruction>("SMT_VFWMADOT" # Slide), 0, 1>;
++    def : Pat<(nxv4f32 (!cast<Intrinsic>("int_riscv_smt_vfwmadot" # Slide)
++                        nxv4f32:$vd, nxv8f16:$vs1, nxv4f16:$vs2)),
++              (!cast<Instruction>("PseudoSMT_VFWMADOT" # Slide # "_M1")
++                  VRM2:$vd, VRM2:$vs1, VR:$vs2,
++                  (XLenVT -1), (XLenVT 4), (XLenVT 3))>;
++  }
++} // Predicates = [HasVendorXSMTVDotII, IsRV64]
+diff --git a/llvm/lib/Target/RISCV/RISCVInstrInfoZa.td b/llvm/lib/Target/RISCV/RISCVInstrInfoZa.td
+index 57aa41c9c3b3..0c7683552d0d 100644
+--- a/llvm/lib/Target/RISCV/RISCVInstrInfoZa.td
++++ b/llvm/lib/Target/RISCV/RISCVInstrInfoZa.td
+@@ -101,7 +101,7 @@ defm : AMOCASPat<"atomic_cmp_swap_i64", "AMOCAS_D_RV64", i64, [IsRV64]>;
+ // Zawrs (Wait-on-Reservation-Set)
+ //===----------------------------------------------------------------------===//
+ 
+-let hasSideEffects = 1, mayLoad = 0, mayStore = 0 in
++let hasSideEffects = 1, mayLoad = 1, mayStore = 1 in
+ class WRSInst<bits<12> funct12, string opcodestr>
+     : RVInstI<0b000, OPC_SYSTEM, (outs), (ins), opcodestr, ""> {
+   let rs1 = 0;
+@@ -112,6 +112,9 @@ class WRSInst<bits<12> funct12, string opcodestr>
+ let Predicates = [HasStdExtZawrs] in {
+ def WRS_NTO : WRSInst<0b000000001101, "wrs.nto">, Sched<[]>;
+ def WRS_STO : WRSInst<0b000000011101, "wrs.sto">, Sched<[]>;
++
++def : Pat<(int_riscv_wrs_nto), (WRS_NTO)>;
++def : Pat<(int_riscv_wrs_sto), (WRS_STO)>;
+ } // Predicates = [HasStdExtZawrs]
+ 
+ //===----------------------------------------------------------------------===//
+diff --git a/llvm/lib/Target/RISCV/RISCVInstrInfoZicbo.td b/llvm/lib/Target/RISCV/RISCVInstrInfoZicbo.td
+index 45ad0ddb0b80..b53b39b41514 100644
+--- a/llvm/lib/Target/RISCV/RISCVInstrInfoZicbo.td
++++ b/llvm/lib/Target/RISCV/RISCVInstrInfoZicbo.td
+@@ -49,9 +49,15 @@ class Prefetch_ri<bits<5> optype, string opcodestr>
+ //===----------------------------------------------------------------------===//
+ 
+ let Predicates = [HasStdExtZicbom] in {
++let hasSideEffects = 1, mayLoad = 1, mayStore = 1 in {
+ def CBO_CLEAN : CBO_r<0b000000000001, "cbo.clean">, Sched<[]>;
+ def CBO_FLUSH : CBO_r<0b000000000010, "cbo.flush">, Sched<[]>;
+ def CBO_INVAL : CBO_r<0b000000000000, "cbo.inval">, Sched<[]>;
++}
++
++def : Pat<(int_riscv_zicbom_clean GPR:$rs1), (CBO_CLEAN GPR:$rs1)>;
++def : Pat<(int_riscv_zicbom_flush GPR:$rs1), (CBO_FLUSH GPR:$rs1)>;
++def : Pat<(int_riscv_zicbom_inval GPR:$rs1), (CBO_INVAL GPR:$rs1)>;
+ } // Predicates = [HasStdExtZicbom]
+ 
+ let Predicates = [HasStdExtZicboz] in {
+diff --git a/llvm/lib/Target/RISCV/RISCVProcessors.td b/llvm/lib/Target/RISCV/RISCVProcessors.td
+index c11af63f9278..2fbc0c6e4ed4 100644
+--- a/llvm/lib/Target/RISCV/RISCVProcessors.td
++++ b/llvm/lib/Target/RISCV/RISCVProcessors.td
+@@ -859,7 +859,7 @@ def XIANGSHAN_KUNMINGHU : RISCVProcessorModel<"xiangshan-kunminghu",
+                                                TuneShiftedZExtWFusion]>;
+ 
+ def SPACEMIT_A100 : RISCVProcessorModel<"spacemit-a100",
+-                                        SpacemitX60Model,
++                                        SpacemitA100Model,
+                                         !listconcat(
+                                         !listremove(RVA23S64Features,
+                                         [FeatureStdExtSha]),
+diff --git a/llvm/lib/Target/RISCV/RISCVRegisterInfo.td b/llvm/lib/Target/RISCV/RISCVRegisterInfo.td
+index 880300b558a5..03fd9e05d0d2 100644
+--- a/llvm/lib/Target/RISCV/RISCVRegisterInfo.td
++++ b/llvm/lib/Target/RISCV/RISCVRegisterInfo.td
+@@ -934,6 +934,12 @@ def VRNoV0 : VReg<!listconcat(VM1VTs, VMaskVTs), (sub VR, V0), 1> {
+   let DiagnosticString = "operand must be a vector register excluding v0";
+ }
+ 
++// A100 IME sparse recovery parameters and block-quantization scales are held
++// in v0 or v1. Keep matrix sources and destinations out of both registers so
++// DiffWithMaskConstraint ($vmask != $vd, $vs1, $vs2) holds by construction.
++def ZZZ_VRSMTV0V1 : VReg<!listconcat(VM1VTs, VMaskVTs), (add V0, V1), 1>;
++def ZZZ_VRSMTNoV0V1 : VReg<!listconcat(VM1VTs, VMaskVTs), (sub VR, V0, V1), 1>;
++
+ def VRM2 : VReg<VM2VTs, (add (sequence "V%uM2", 8, 31, 2),
+                              (sequence "V%uM2", 6, 0, 2)), 2> {
+   let CoerceFromRegClass = VR;
+diff --git a/llvm/lib/Target/RISCV/RISCVSchedSpacemitA100.td b/llvm/lib/Target/RISCV/RISCVSchedSpacemitA100.td
+new file mode 100644
+index 000000000000..bd2e43f4ee35
+--- /dev/null
++++ b/llvm/lib/Target/RISCV/RISCVSchedSpacemitA100.td
+@@ -0,0 +1,88 @@
++//===-- RISCVSchedSpacemitA100.td - A100 IME Scheduling ------*- tablegen -*-===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++
++// Calibrated SpacemiT K3 A100 scheduling model with pipelined IME 2.0 unit.
++def SpacemitA100Model : SpacemitX60SchedModel;
++defm SMTA100Base : SpacemitX60ModelResources<SpacemitA100Model, 3, 4, 1024>;
++defm SMTA100Base : SpacemitX60CopyResources<SpacemitA100Model, "SMTA100Base">;
++
++let SchedModel = SpacemitA100Model in {
++  def SMTA100_IME : ProcResource<1>;
++  let ReleaseAtCycles = [1] in {
++    def SMTA100WriteIntDot : SchedWriteRes<[SMTA100_IME]> { let Latency = 8; }
++    def SMTA100WriteSparseDot : SchedWriteRes<[SMTA100_IME]> { let Latency = 9; }
++    def SMTA100WriteHPDot : SchedWriteRes<[SMTA100_IME]> { let Latency = 10; }
++    def SMTA100WriteFPDot : SchedWriteRes<[SMTA100_IME]> { let Latency = 10; }
++  }
++  def : InstRW<[SMTA100WriteIntDot, ReadDefault, ReadDefault, ReadDefault],
++               (instrs SMT_VMADOTvtype, SMT_VMADOTUvtype,
++                       SMT_VMADOTSUvtype, SMT_VMADOTUSvtype,
++                       SMT_VMADOT1vtype, SMT_VMADOT1Uvtype,
++                       SMT_VMADOT1SUvtype, SMT_VMADOT1USvtype,
++                       SMT_VMADOT2vtype, SMT_VMADOT2Uvtype,
++                       SMT_VMADOT2SUvtype, SMT_VMADOT2USvtype,
++                       SMT_VMADOT3vtype, SMT_VMADOT3Uvtype,
++                       SMT_VMADOT3SUvtype, SMT_VMADOT3USvtype,
++                       PseudoSMT_VMADOT_M1, PseudoSMT_VMADOTU_M1,
++                       PseudoSMT_VMADOTSU_M1, PseudoSMT_VMADOTUS_M1,
++                       PseudoSMT_VMADOT1_M1, PseudoSMT_VMADOT1U_M1,
++                       PseudoSMT_VMADOT1SU_M1, PseudoSMT_VMADOT1US_M1,
++                       PseudoSMT_VMADOT2_M1, PseudoSMT_VMADOT2U_M1,
++                       PseudoSMT_VMADOT2SU_M1, PseudoSMT_VMADOT2US_M1,
++                       PseudoSMT_VMADOT3_M1, PseudoSMT_VMADOT3U_M1,
++                       PseudoSMT_VMADOT3SU_M1, PseudoSMT_VMADOT3US_M1)>;
++  def : InstRW<[SMTA100WriteSparseDot, ReadDefault, ReadDefault, ReadDefault,
++                ReadDefault],
++               (instrs SMT_VMADOT_SP, SMT_VMADOTU_SP,
++                       SMT_VMADOTSU_SP, SMT_VMADOTUS_SP,
++                       PseudoSMT_VMADOT_SP_M1, PseudoSMT_VMADOTU_SP_M1,
++                       PseudoSMT_VMADOTSU_SP_M1, PseudoSMT_VMADOTUS_SP_M1)>;
++  def : InstRW<[SMTA100WriteHPDot, ReadDefault, ReadDefault, ReadDefault,
++                ReadDefault],
++               (instrs SMT_VMADOT_HP, SMT_VMADOTU_HP,
++                       SMT_VMADOTSU_HP, SMT_VMADOTUS_HP,
++                       PseudoSMT_VMADOT_HP_M1, PseudoSMT_VMADOTU_HP_M1,
++                       PseudoSMT_VMADOTSU_HP_M1, PseudoSMT_VMADOTUS_HP_M1)>;
++  def : InstRW<[SMTA100WriteFPDot, ReadDefault, ReadDefault, ReadDefault],
++               (instrs SMT_VFWMADOT, SMT_VFWMADOT1, SMT_VFWMADOT2, SMT_VFWMADOT3,
++                       PseudoSMT_VFWMADOT_M1, PseudoSMT_VFWMADOT1_M1,
++                       PseudoSMT_VFWMADOT2_M1, PseudoSMT_VFWMADOT3_M1)>;
++
++  def SMTA100WritePack : SchedWriteRes<[SMTA100Base_VIEU]> {
++    let Latency = 5;
++    let ReleaseAtCycles = [4];
++  }
++  def SMTA100WriteNarrowPack : SchedWriteRes<[SMTA100Base_VIEU]> {
++    let Latency = 3;
++    let ReleaseAtCycles = [2];
++  }
++  def SMTA100WriteSlowUnpack : SchedWriteRes<[SMTA100Base_VIEU]> {
++    let Latency = 13;
++    let ReleaseAtCycles = [13];
++  }
++  def SMTA100WriteUnpack256 : SchedWriteRes<[SMTA100Base_VIEU]> {
++    let Latency = 6;
++    let ReleaseAtCycles = [4];
++  }
++  def SMTA100WriteUnpack : SchedWriteVariant<[
++    SchedVar<MCSchedPredicate<CheckImmOperandLT<3, 2>>,
++             [SMTA100WriteSlowUnpack]>,
++    SchedVar<MCSchedPredicate<CheckImmOperand<3, 2>>,
++             [SMTA100WriteUnpack256]>,
++    SchedVar<NoSchedPred, [SMTA100WritePack]>
++  ]>;
++  def : InstRW<[SMTA100WritePack, ReadDefault, ReadDefault],
++               (instrs SMT_VPACK_VV, PseudoSMT_VPACK_VV_M1)>;
++  def : InstRW<[SMTA100WriteUnpack, ReadDefault, ReadDefault],
++               (instrs SMT_VUPACK_VV, PseudoSMT_VUPACK_VV_M1)>;
++  def : InstRW<[SMTA100WriteNarrowPack, ReadDefault, ReadDefault],
++               (instrs SMT_VNPACK_VV, SMT_VNSPACK_VV,
++                       SMT_VNPACK4_VV, SMT_VNSPACK4_VV,
++                       PseudoSMT_VNPACK_VV_M1, PseudoSMT_VNSPACK_VV_M1,
++                       PseudoSMT_VNPACK4_VV_M1, PseudoSMT_VNSPACK4_VV_M1)>;
++}
+diff --git a/llvm/lib/Target/RISCV/RISCVSchedSpacemitX60.td b/llvm/lib/Target/RISCV/RISCVSchedSpacemitX60.td
+index 95f8c1c48783..8688df7baaac 100644
+--- a/llvm/lib/Target/RISCV/RISCVSchedSpacemitX60.td
++++ b/llvm/lib/Target/RISCV/RISCVSchedSpacemitX60.td
+@@ -137,22 +137,22 @@ class SMX60GetLMulCycles<string mx> {
+   );
+ }
+ 
+-class SMX60GetVLMAX<string mx, int sew> {
++class SMX60GetVLMAX<string mx, int sew, int VLEN = SMX60VLEN> {
+   defvar LMUL = SMX60GetLMulCycles<mx>.c;
+   int val = !cond(
+-    !eq(mx, "MF2") : !div(!div(SMX60VLEN, 2), sew),
+-    !eq(mx, "MF4") : !div(!div(SMX60VLEN, 4), sew),
+-    !eq(mx, "MF8") : !div(!div(SMX60VLEN, 8), sew),
+-    true: !div(!mul(SMX60VLEN, LMUL), sew)
++    !eq(mx, "MF2") : !div(!div(VLEN, 2), sew),
++    !eq(mx, "MF4") : !div(!div(VLEN, 4), sew),
++    !eq(mx, "MF8") : !div(!div(VLEN, 8), sew),
++    true: !div(!mul(VLEN, LMUL), sew)
+   );
+ }
+ 
+ // Latency for segmented loads and stores are calculated as vl * nf.
+-class SMX60SegmentedLdStCycles<string mx, int sew, int nf> {
+-  int c = !mul(SMX60GetVLMAX<mx, sew>.val, nf);
++class SMX60SegmentedLdStCycles<string mx, int sew, int nf, int VLEN = SMX60VLEN> {
++  int c = !mul(SMX60GetVLMAX<mx, sew, VLEN>.val, nf);
+ }
+ 
+-def SpacemitX60Model : SchedMachineModel {
++class SpacemitX60SchedModel : SchedMachineModel {
+   let IssueWidth        = 2; // dual-issue
+   let MicroOpBufferSize = 0; // in-order
+   let LoadLatency       = 3; // worse case: >= 3
+@@ -164,7 +164,12 @@ def SpacemitX60Model : SchedMachineModel {
+                              HasStdExtZksed, HasStdExtZksh, HasStdExtZkr];
+ }
+ 
+-let SchedModel = SpacemitX60Model in {
++multiclass SpacemitX60ModelResources<SchedMachineModel Model,
++                                     int VSetCycles = 1,
++                                     int VSetVLCycles = 1,
++                                     int VLEN = SMX60VLEN> {
++defvar ResourcePrefix = NAME;
++let SchedModel = Model in {
+ 
+ //===----------------------------------------------------------------------===//
+ // Define processor resources for Spacemit-X60
+@@ -172,34 +177,44 @@ let SchedModel = SpacemitX60Model in {
+ // Information gathered from the C908 user manual:
+ let BufferSize = 0 in {
+   // The LSU supports dual issue for scalar store/load instructions
+-  def SMX60_LS : ProcResource<2>;
++  def _LS : ProcResource<2>;
+ 
+   // An IEU can decode and issue two instructions at the same time
+-  def SMX60_IEUA : ProcResource<1>;
+-  def SMX60_IEUB : ProcResource<1>;
+-  def SMX60_IEU : ProcResGroup<[SMX60_IEUA, SMX60_IEUB]>;
++  def _IEUA : ProcResource<1>;
++  def _IEUB : ProcResource<1>;
++  def _IEU : ProcResGroup<[!cast<ProcResource>(ResourcePrefix # "_IEUA"),
++                           !cast<ProcResource>(ResourcePrefix # "_IEUB")]>;
+ 
+   // Although the X60 does appear to support multiple issue for at least some
+   // floating point instructions, this model assumes single issue as
+   // increasing it reduces the gains we saw in performance
+-  def SMX60_FP : ProcResource<1>;
++  def _FP : ProcResource<1>;
+ 
+   // Vector pipeline
+   // Single issue for vector store/load instructions
+-  def SMX60_VLS : ProcResource<1>;
++  def _VLS : ProcResource<1>;
+ 
+   // The C908 user manual says: "Vector floating-point units support vector
+   // floating-point computation of different bits. In addition, vector integer
+   // units are added". Developer confirmed it's a separate VIEU
+-  def SMX60_VIEU : ProcResource<1>;
++  def _VIEU : ProcResource<1>;
+ 
+   // The C908 user manual says: "The vector execution unit is developed by
+   // extending the floating-point unit", so let's assume single issue for now
+-  def SMX60_VFP : ProcResource<1>;
++  def _VFP : ProcResource<1>;
+ }
+ 
+ //===----------------------------------------------------------------------===//
+ 
++  defvar SMX60_LS = !cast<ProcResource>(ResourcePrefix # "_LS");
++  defvar SMX60_IEUA = !cast<ProcResource>(ResourcePrefix # "_IEUA");
++  defvar SMX60_IEUB = !cast<ProcResource>(ResourcePrefix # "_IEUB");
++  defvar SMX60_IEU = !cast<ProcResGroup>(ResourcePrefix # "_IEU");
++  defvar SMX60_FP = !cast<ProcResource>(ResourcePrefix # "_FP");
++  defvar SMX60_VLS = !cast<ProcResource>(ResourcePrefix # "_VLS");
++  defvar SMX60_VIEU = !cast<ProcResource>(ResourcePrefix # "_VIEU");
++  defvar SMX60_VFP = !cast<ProcResource>(ResourcePrefix # "_VFP");
++
+ // Branching
+ def : WriteRes<WriteJmp, [SMX60_IEUA]>;
+ def : WriteRes<WriteJal, [SMX60_IEUA]>;
+@@ -385,9 +400,13 @@ let Latency = 4 in {
+ }
+ 
+ // 6. Configuration-Setting Instructions
+-def : WriteRes<WriteVSETVLI, [SMX60_IEUA]>;
+-def : WriteRes<WriteVSETIVLI, [SMX60_IEUA]>;
+-def : WriteRes<WriteVSETVL, [SMX60_IEUA]>;
++let Latency = VSetCycles, ReleaseAtCycles = [VSetCycles] in {
++  def : WriteRes<WriteVSETVLI, [SMX60_IEUA]>;
++  def : WriteRes<WriteVSETIVLI, [SMX60_IEUA]>;
++}
++let Latency = VSetVLCycles, ReleaseAtCycles = [VSetVLCycles] in {
++  def : WriteRes<WriteVSETVL, [SMX60_IEUA]>;
++}
+ 
+ // 7. Vector Loads and Stores
+ foreach mx = SchedMxList in {
+@@ -417,13 +436,13 @@ foreach mx = SchedMxList in {
+ 
+   // Strided and indexed loads and stores
+   foreach eew = [8, 16, 32, 64] in {
+-    defvar StridedLdStLatAndOcc = SMX60GetVLMAX<mx, eew>.val;
++    defvar StridedLdStLatAndOcc = SMX60GetVLMAX<mx, eew, VLEN>.val;
+     let Latency = StridedLdStLatAndOcc, ReleaseAtCycles = [StridedLdStLatAndOcc] in {
+       defm "" : LMULWriteResMX<"WriteVLDS"  # eew, [SMX60_VLS], mx, IsWorstCase>;
+       defm "" : LMULWriteResMX<"WriteVSTS"  # eew, [SMX60_VLS], mx, IsWorstCase>;
+     }
+ 
+-    defvar IndexedLdStLatAndOcc = !div(SMX60GetVLMAX<mx, eew>.val, 2);
++    defvar IndexedLdStLatAndOcc = !div(SMX60GetVLMAX<mx, eew, VLEN>.val, 2);
+     let Latency = IndexedLdStLatAndOcc, ReleaseAtCycles = [IndexedLdStLatAndOcc] in {
+       defm "" : LMULWriteResMX<"WriteVLDUX" # eew, [SMX60_VLS], mx, IsWorstCase>;
+       defm "" : LMULWriteResMX<"WriteVLDOX" # eew, [SMX60_VLS], mx, IsWorstCase>;
+@@ -440,7 +459,7 @@ foreach mx = SchedMxList in {
+     foreach eew = [8, 16, 32, 64] in {
+       defvar IsWorstCase = SMX60IsWorstCaseMX<mx, SchedMxList>.c;
+ 
+-      defvar SegmentedLdStLatAndOcc = SMX60SegmentedLdStCycles<mx, eew, nf>.c;
++      defvar SegmentedLdStLatAndOcc = SMX60SegmentedLdStCycles<mx, eew, nf, VLEN>.c;
+       let Latency = SegmentedLdStLatAndOcc, ReleaseAtCycles = [SegmentedLdStLatAndOcc] in {
+         // Unit-stride segmented
+         defm "" : LMULWriteResMX<"WriteVLSEG" # nf # "e" #eew, [SMX60_VLS], mx, IsWorstCase>;
+@@ -499,7 +518,7 @@ foreach mx = SchedMxList in {
+   }
+ 
+   let Latency = VIALULat in
+-  def SMX60WriteVCOPY_ # mx : SchedWriteRes<[]>;
++  def NAME # "WriteVCOPY_" # mx : SchedWriteRes<[]>;
+ 
+   defvar VILogicalLat = ConstValueUntilLMULThenDouble<"M2", 4, mx>.c;
+   defvar VILogicalOcc = ConstValueUntilLMULThenDouble<"MF2", 1, mx>.c;
+@@ -1039,26 +1058,6 @@ def : WriteRes<WriteCSR, [SMX60_IEU]>;
+ def : WriteRes<WriteNop, [SMX60_IEU]>;
+ def : WriteRes<WriteRdVLENB, [SMX60_IEUA]>;
+ 
+-// Assign scheduling info to COPY instructions.
+-// Note: We try NOT to assign ProcResource but only latency to vector COPY because
+-// those resources might prevent those COPYs from showing up to the scheulder
+-// until it's too late.
+-// Specifically, for a given COPY of live-in (physical) register, ideally we want it
+-// to be visible to the top available queue as early as possible so that it can be scheduled
+-// at the beginning of the function. Assigning resource to vector COPYs might risk
+-// creating structural hazard that prevents those COPYs from even entering the available
+-// queue and as a consequence, sinking those COPYs.
+-// I see little difference on assigning ProcResource to scalar COPY or not, so I'm still
+-// assigning WriteIALU to it.
+-def SMX60CopySchedWriteVariant : SchedWriteVariant<[
+-  SchedVar<SchedPredicate<[{ TII->isVRegCopy(MI, /*LMUL=*/1) }]>, [SMX60WriteVCOPY_M1]>,
+-  SchedVar<SchedPredicate<[{ TII->isVRegCopy(MI, /*LMUL=*/2) }]>, [SMX60WriteVCOPY_M2]>,
+-  SchedVar<SchedPredicate<[{ TII->isVRegCopy(MI, /*LMUL=*/4) }]>, [SMX60WriteVCOPY_M4]>,
+-  SchedVar<SchedPredicate<[{ TII->isVRegCopy(MI, /*LMUL=*/8) }]>, [SMX60WriteVCOPY_M8]>,
+-  SchedVar<NoSchedPred,                                           [WriteIALU]>
+-]>;
+-def : InstRW<[SMX60CopySchedWriteVariant], (instrs COPY)>;
+-
+ //===----------------------------------------------------------------------===//
+ // Bypass and advance
+ def : ReadAdvance<ReadJmp, 0>;
+@@ -1350,3 +1349,28 @@ defm : UnsupportedSchedZvk;
+ defm : UnsupportedSchedSFB;
+ defm : UnsupportedSchedXsf;
+ }
++
++} // SpacemitX60ModelResources
++
++def SpacemitX60Model : SpacemitX60SchedModel;
++defm SMX60 : SpacemitX60ModelResources<SpacemitX60Model>;
++
++multiclass SpacemitX60CopyResources<SchedMachineModel Model,
++                                    string ResourcePrefix> {
++let SchedModel = Model in {
++  defvar VCopyM1 = !cast<SchedWrite>(ResourcePrefix # "WriteVCOPY_M1");
++  defvar VCopyM2 = !cast<SchedWrite>(ResourcePrefix # "WriteVCOPY_M2");
++  defvar VCopyM4 = !cast<SchedWrite>(ResourcePrefix # "WriteVCOPY_M4");
++  defvar VCopyM8 = !cast<SchedWrite>(ResourcePrefix # "WriteVCOPY_M8");
++def NAME # "CopySchedWriteVariant" : SchedWriteVariant<[
++  SchedVar<SchedPredicate<[{ TII->isVRegCopy(MI, /*LMUL=*/1) }]>, [VCopyM1]>,
++  SchedVar<SchedPredicate<[{ TII->isVRegCopy(MI, /*LMUL=*/2) }]>, [VCopyM2]>,
++  SchedVar<SchedPredicate<[{ TII->isVRegCopy(MI, /*LMUL=*/4) }]>, [VCopyM4]>,
++  SchedVar<SchedPredicate<[{ TII->isVRegCopy(MI, /*LMUL=*/8) }]>, [VCopyM8]>,
++  SchedVar<NoSchedPred,                                           [WriteIALU]>
++]>;
++def : InstRW<[!cast<SchedWrite>(ResourcePrefix # "CopySchedWriteVariant")],
++             (instrs COPY)>;
++}
++}
++defm SMX60 : SpacemitX60CopyResources<SpacemitX60Model, "SMX60">;
+diff --git a/llvm/lib/Target/RISCV/RISCVTargetParserDef.td b/llvm/lib/Target/RISCV/RISCVTargetParserDef.td
+index c864c3fb0ea1..102401a94d23 100644
+--- a/llvm/lib/Target/RISCV/RISCVTargetParserDef.td
++++ b/llvm/lib/Target/RISCV/RISCVTargetParserDef.td
+@@ -26,6 +26,7 @@ def SiFiveP600Model : SchedMachineModel;
+ def SiFiveP800Model : SchedMachineModel;
+ def SiFiveX100Model : SchedMachineModel;
+ def SiFiveX390Model : SchedMachineModel;
++def SpacemitA100Model : SchedMachineModel;
+ def SpacemitX100Model : SchedMachineModel;
+ def SpacemitX60Model : SchedMachineModel;
+ def SyntacoreSCR1Model : SchedMachineModel;
+diff --git a/llvm/test/CodeGen/RISCV/trex-spacemit-a100-isel.ll b/llvm/test/CodeGen/RISCV/trex-spacemit-a100-isel.ll
+new file mode 100644
+index 000000000000..0068ae6e467b
+--- /dev/null
++++ b/llvm/test/CodeGen/RISCV/trex-spacemit-a100-isel.ll
+@@ -0,0 +1,207 @@
++; RUN: llc -mtriple=riscv64 -mcpu=spacemit-a100 -verify-machineinstrs < %s | FileCheck %s
++; RUN: opt -passes='default<O3>' -S < %s | llc -mtriple=riscv64 -mcpu=spacemit-a100 -verify-machineinstrs | FileCheck %s --check-prefix=OPT
++
++declare i64 @llvm.riscv.vsetvlimax.i64(i64 immarg, i64 immarg)
++declare <vscale x 4 x half> @llvm.riscv.vle.nxv4f16.i64(<vscale x 4 x half>, ptr, i64)
++declare <vscale x 8 x i8> @llvm.riscv.vle.nxv8i8.i64(<vscale x 8 x i8>, ptr, i64)
++declare void @llvm.riscv.vse.nxv4f32.i64(<vscale x 4 x float>, ptr, i64)
++declare void @llvm.riscv.vse.nxv4i32.i64(<vscale x 4 x i32>, ptr, i64)
++declare void @llvm.riscv.vse.nxv16i8.i64(<vscale x 16 x i8>, ptr, i64)
++declare void @llvm.riscv.vse.nxv8i16.i64(<vscale x 8 x i16>, ptr, i64)
++declare <vscale x 4 x float> @llvm.riscv.smt.vfwmadot(<vscale x 4 x float>, <vscale x 4 x half>, <vscale x 4 x half>)
++declare <vscale x 4 x float> @llvm.riscv.smt.vfwmadot1(<vscale x 4 x float>, <vscale x 8 x half>, <vscale x 4 x half>)
++declare <vscale x 4 x i32> @llvm.riscv.smt.vmadot(<vscale x 4 x i32>, <vscale x 8 x i8>, <vscale x 8 x i8>, i32 immarg)
++declare <vscale x 4 x i32> @llvm.riscv.smt.vmadot2(<vscale x 4 x i32>, <vscale x 16 x i8>, <vscale x 8 x i8>)
++declare <vscale x 4 x i32> @llvm.riscv.smt.vmadot.sp(<vscale x 4 x i32>, <vscale x 16 x i8>, <vscale x 8 x i8>, <vscale x 8 x i8>, i32 immarg, i32 immarg)
++declare <vscale x 4 x half> @llvm.riscv.smt.vmadot.hp(<vscale x 4 x half>, <vscale x 8 x i8>, <vscale x 8 x i8>, <vscale x 8 x i8>, i32 immarg, i32 immarg)
++declare <vscale x 16 x i8> @llvm.riscv.smt.vpack.nxv16i8(<vscale x 8 x i8>, <vscale x 8 x i8>, i32 immarg)
++declare <vscale x 8 x i16> @llvm.riscv.smt.vpack.nxv8i16(<vscale x 4 x i16>, <vscale x 4 x i16>, i32 immarg)
++declare <vscale x 4 x i32> @llvm.riscv.smt.vupack.nxv4i32(<vscale x 2 x i32>, <vscale x 2 x i32>, i32 immarg)
++declare <vscale x 8 x i8> @llvm.riscv.smt.vnpack.nxv4i16(<vscale x 4 x i16>, <vscale x 4 x i16>, i32 immarg)
++declare <vscale x 8 x i8> @llvm.riscv.smt.vnpack4(<vscale x 8 x i8>, <vscale x 8 x i8>, i32 immarg)
++declare void @llvm.riscv.zicbom.clean(ptr)
++declare void @llvm.riscv.zicbom.flush(ptr)
++declare void @llvm.riscv.zicbom.inval(ptr)
++declare i64 @llvm.riscv.lr.d(ptr)
++declare void @llvm.riscv.wrs.sto()
++declare void @llvm.riscv.wrs.nto()
++declare void @llvm.riscv.fence(i32 immarg, i32 immarg)
++
++; 1. FP16 inner hot loop: single preheader `vsetvli *, zero, e16, m1, ta, ma`,
++;    ZERO vsetvli/vsetivli and ZERO whole-register vl*r/vs*r anywhere inside the loop!
++; CHECK-LABEL: f16_hot_loop:
++; CHECK: vsetvli {{[a-z0-9]+}}, zero, e16, m1, ta, ma
++; CHECK: .LBB0_1:
++; CHECK-NOT: {{vseti?vli|vl[1248]r|vs[1248]r}}
++; CHECK: vle16.v
++; CHECK-NOT: {{vseti?vli|vl[1248]r|vs[1248]r}}
++; CHECK: vle16.v
++; CHECK-NOT: {{vseti?vli|vl[1248]r|vs[1248]r}}
++; CHECK: smt.vfwmadot {{v([02468]|[12][02468]|30)}}, {{v[0-9]+}}, {{v[0-9]+}}
++; CHECK-NOT: {{vseti?vli|vl[1248]r|vs[1248]r}}
++; CHECK: bnez
++define <vscale x 4 x float> @f16_hot_loop(<vscale x 4 x float> %acc0, ptr %ap, ptr %bp, i64 %n) nounwind {
++entry:
++  %vl = call i64 @llvm.riscv.vsetvlimax.i64(i64 1, i64 0)
++  br label %loop
++loop:
++  %i = phi i64 [ 0, %entry ], [ %next, %loop ]
++  %acc = phi <vscale x 4 x float> [ %acc0, %entry ], [ %acc1, %loop ]
++  %off = shl i64 %i, 7
++  %pa = getelementptr i8, ptr %ap, i64 %off
++  %pb = getelementptr i8, ptr %bp, i64 %off
++  %a = call <vscale x 4 x half> @llvm.riscv.vle.nxv4f16.i64(<vscale x 4 x half> poison, ptr %pa, i64 %vl)
++  %b = call <vscale x 4 x half> @llvm.riscv.vle.nxv4f16.i64(<vscale x 4 x half> poison, ptr %pb, i64 %vl)
++  %acc1 = call <vscale x 4 x float> @llvm.riscv.smt.vfwmadot(<vscale x 4 x float> %acc, <vscale x 4 x half> %a, <vscale x 4 x half> %b)
++  %next = add nuw i64 %i, 1
++  %rem = sub i64 %n, %next
++  %cond = icmp ne i64 %rem, 0
++  br i1 %cond, label %loop, label %exit, !llvm.loop !0
++exit:
++  ret <vscale x 4 x float> %acc1
++}
++
++; 2. INT8/INT4 inner hot loop: single preheader `vsetvli *, zero, e8, m1, ta, ma`,
++;    ZERO vsetvli/vsetivli and ZERO whole-register vl*r/vs*r anywhere inside the loop!
++; CHECK-LABEL: i8_i4_hot_loop:
++; CHECK: vsetvli {{[a-z0-9]+}}, zero, e8, m1, ta, ma
++; CHECK: .LBB1_1:
++; CHECK-NOT: {{vseti?vli|vl[1248]r|vs[1248]r}}
++; CHECK: vle8.v
++; CHECK-NOT: {{vseti?vli|vl[1248]r|vs[1248]r}}
++; CHECK: vle8.v
++; CHECK-NOT: {{vseti?vli|vl[1248]r|vs[1248]r}}
++; CHECK: smt.vmadot {{v([02468]|[12][02468]|30)}}, {{v[0-9]+}}, {{v[0-9]+}}, i8
++; CHECK-NOT: {{vseti?vli|vl[1248]r|vs[1248]r}}
++; CHECK: smt.vmadot {{v([02468]|[12][02468]|30)}}, {{v[0-9]+}}, {{v[0-9]+}}, i4
++; CHECK-NOT: {{vseti?vli|vl[1248]r|vs[1248]r}}
++; CHECK: bnez
++define <vscale x 4 x i32> @i8_i4_hot_loop(<vscale x 4 x i32> %acc0, ptr %ap, ptr %bp, i64 %n) nounwind {
++entry:
++  %vl = call i64 @llvm.riscv.vsetvlimax.i64(i64 0, i64 0)
++  br label %loop
++loop:
++  %i = phi i64 [ 0, %entry ], [ %next, %loop ]
++  %acc = phi <vscale x 4 x i32> [ %acc0, %entry ], [ %acc2, %loop ]
++  %off = shl i64 %i, 7
++  %pa = getelementptr i8, ptr %ap, i64 %off
++  %pb = getelementptr i8, ptr %bp, i64 %off
++  %a = call <vscale x 8 x i8> @llvm.riscv.vle.nxv8i8.i64(<vscale x 8 x i8> poison, ptr %pa, i64 %vl)
++  %b = call <vscale x 8 x i8> @llvm.riscv.vle.nxv8i8.i64(<vscale x 8 x i8> poison, ptr %pb, i64 %vl)
++  %acc1 = call <vscale x 4 x i32> @llvm.riscv.smt.vmadot(<vscale x 4 x i32> %acc, <vscale x 8 x i8> %a, <vscale x 8 x i8> %b, i32 3)
++  %acc2 = call <vscale x 4 x i32> @llvm.riscv.smt.vmadot(<vscale x 4 x i32> %acc1, <vscale x 8 x i8> %a, <vscale x 8 x i8> %b, i32 2)
++  %next = add nuw i64 %i, 1
++  %rem = sub i64 %n, %next
++  %cond = icmp ne i64 %rem, 0
++  br i1 %cond, label %loop, label %exit, !llvm.loop !0
++exit:
++  ret <vscale x 4 x i32> %acc2
++}
++
++; 3. Slide, SP (i8 & i4), HP (e8, m1, vmask in v0/v1, vd/vs1/vs2 != v0/v1), even VRM2 pairs,
++;    and explicit vse32.v (ZERO vs*r.v whole-register stores).
++; CHECK-LABEL: test_slide_sp_hp_pack:
++; CHECK-NOT: {{vl[1248]r|vs[1248]r}}
++; CHECK-DAG: smt.vmadot.hp {{v([2-9]|[123][0-9])}}, {{v([2-9]|[123][0-9])}}, {{v([2-9]|[123][0-9])}}, v{{[01]}}, 7, i8
++; CHECK-DAG: smt.vmadot2 {{v([02468]|[12][02468]|30)}}, {{v([02468]|[12][02468]|30)}}, {{v[0-9]+}}, i8
++; CHECK-DAG: smt.vmadot.sp {{v([2468]|[12][02468]|30)}}, {{v([2468]|[12][02468]|30)}}, {{v([2-9]|[123][0-9])}}, v{{[01]}}, 3, i8
++; CHECK-DAG: smt.vmadot.sp {{v([2468]|[12][02468]|30)}}, {{v([2468]|[12][02468]|30)}}, {{v([2-9]|[123][0-9])}}, v{{[01]}}, 1, i4
++; CHECK-DAG: smt.vfwmadot1 {{v([02468]|[12][02468]|30)}}, {{v([02468]|[12][02468]|30)}}, {{v[0-9]+}}
++; CHECK: vse32.v
++; CHECK: vse32.v
++; CHECK-NOT: {{vl[1248]r|vs[1248]r}}
++; CHECK: ret
++define <vscale x 4 x half> @test_slide_sp_hp_pack(
++    <vscale x 4 x float> %facc, <vscale x 8 x half> %fa2, <vscale x 4 x half> %fb,
++    <vscale x 4 x i32> %iacc, <vscale x 16 x i8> %ia2, <vscale x 8 x i8> %ib,
++    <vscale x 8 x i8> %msk, <vscale x 4 x half> %hpacc, ptr %outf, ptr %outi) nounwind {
++  %vl32m2 = call i64 @llvm.riscv.vsetvlimax.i64(i64 2, i64 1)
++  %f1 = call <vscale x 4 x float> @llvm.riscv.smt.vfwmadot1(<vscale x 4 x float> %facc, <vscale x 8 x half> %fa2, <vscale x 4 x half> %fb)
++  call void @llvm.riscv.vse.nxv4f32.i64(<vscale x 4 x float> %f1, ptr %outf, i64 %vl32m2)
++  %i1 = call <vscale x 4 x i32> @llvm.riscv.smt.vmadot2(<vscale x 4 x i32> %iacc, <vscale x 16 x i8> %ia2, <vscale x 8 x i8> %ib)
++  %i2 = call <vscale x 4 x i32> @llvm.riscv.smt.vmadot.sp(<vscale x 4 x i32> %i1, <vscale x 16 x i8> %ia2, <vscale x 8 x i8> %ib, <vscale x 8 x i8> %msk, i32 3, i32 3)
++  %i3 = call <vscale x 4 x i32> @llvm.riscv.smt.vmadot.sp(<vscale x 4 x i32> %i2, <vscale x 16 x i8> %ia2, <vscale x 8 x i8> %ib, <vscale x 8 x i8> %msk, i32 1, i32 2)
++  call void @llvm.riscv.vse.nxv4i32.i64(<vscale x 4 x i32> %i3, ptr %outi, i64 %vl32m2)
++  %hp = call <vscale x 4 x half> @llvm.riscv.smt.vmadot.hp(<vscale x 4 x half> %hpacc, <vscale x 8 x i8> %ib, <vscale x 8 x i8> %ib, <vscale x 8 x i8> %msk, i32 7, i32 3)
++  ret <vscale x 4 x half> %hp
++}
++
++; 4. VPACK/VUPACK/VNPACK multi-SEW (B37 compliance) with exact per-op SEW vsetvli and even VRM2 vd.
++; CHECK-LABEL: test_vpack_sews:
++; CHECK: vsetvli {{[a-z0-9]+}}, zero, e16, m1, ta, ma
++; CHECK-NEXT: smt.vpack.vv {{v([02468]|[12][02468]|30)}}, {{v[0-9]+}}, {{v[0-9]+}}, 1
++; CHECK: vsetvli {{[a-z0-9]+}}, zero, e8, m1, ta, ma
++; CHECK-NEXT: smt.vpack.vv {{v([02468]|[12][02468]|30)}}, {{v[0-9]+}}, {{v[0-9]+}}, 0
++; CHECK: smt.vnpack.vv {{v[0-9]+}}, {{v[0-9]+}}, {{v[0-9]+}}, 0
++; CHECK: smt.vnpack4.vv {{v[0-9]+}}, {{v[0-9]+}}, {{v[0-9]+}}, 1
++; CHECK: vsetvli {{[a-z0-9]+}}, zero, e32, m1, ta, ma
++; CHECK-NEXT: smt.vupack.vv {{v([02468]|[12][02468]|30)}}, {{v[0-9]+}}, {{v[0-9]+}}, 2
++; CHECK: ret
++define <vscale x 8 x i8> @test_vpack_sews(
++    <vscale x 8 x i8> %a8, <vscale x 8 x i8> %b8,
++    <vscale x 4 x i16> %a16, <vscale x 4 x i16> %b16,
++    <vscale x 2 x i32> %a32, <vscale x 2 x i32> %b32,
++    ptr %o8, ptr %o16, ptr %o32) nounwind {
++  %vl8m2 = call i64 @llvm.riscv.vsetvlimax.i64(i64 0, i64 1)
++  %vl16m2 = call i64 @llvm.riscv.vsetvlimax.i64(i64 1, i64 1)
++  %vl32m2 = call i64 @llvm.riscv.vsetvlimax.i64(i64 2, i64 1)
++  %p8 = call <vscale x 16 x i8> @llvm.riscv.smt.vpack.nxv16i8(<vscale x 8 x i8> %a8, <vscale x 8 x i8> %b8, i32 0)
++  call void @llvm.riscv.vse.nxv16i8.i64(<vscale x 16 x i8> %p8, ptr %o8, i64 %vl8m2)
++  %p16 = call <vscale x 8 x i16> @llvm.riscv.smt.vpack.nxv8i16(<vscale x 4 x i16> %a16, <vscale x 4 x i16> %b16, i32 1)
++  call void @llvm.riscv.vse.nxv8i16.i64(<vscale x 8 x i16> %p16, ptr %o16, i64 %vl16m2)
++  %u32 = call <vscale x 4 x i32> @llvm.riscv.smt.vupack.nxv4i32(<vscale x 2 x i32> %a32, <vscale x 2 x i32> %b32, i32 2)
++  call void @llvm.riscv.vse.nxv4i32.i64(<vscale x 4 x i32> %u32, ptr %o32, i64 %vl32m2)
++  %np = call <vscale x 8 x i8> @llvm.riscv.smt.vnpack.nxv4i16(<vscale x 4 x i16> %a16, <vscale x 4 x i16> %b16, i32 0)
++  %np4 = call <vscale x 8 x i8> @llvm.riscv.smt.vnpack4(<vscale x 8 x i8> %np, <vscale x 8 x i8> %b8, i32 1)
++  ret <vscale x 8 x i8> %np4
++}
++
++; 5. Standard RVA23 system/cache/sync intrinsics: Zicbom, Zalrsc lr.d, Zawrs wrs.*, I/O + 0-mask fence.
++; CHECK-LABEL: test_rva23_system_intrinsics:
++; CHECK: cbo.clean (a0)
++; CHECK: cbo.flush (a0)
++; CHECK: fence rw, io
++; CHECK: fence w, o
++; CHECK: fence o, w
++; CHECK: fence io, rw
++; CHECK: fence 0, 0
++; CHECK: cbo.inval (a0)
++; CHECK: lr.d a0, (a0)
++; CHECK: wrs.sto
++; CHECK: wrs.nto
++define i64 @test_rva23_system_intrinsics(ptr %p) nounwind {
++  call void @llvm.riscv.zicbom.clean(ptr %p)
++  call void @llvm.riscv.zicbom.flush(ptr %p)
++  call void @llvm.riscv.fence(i32 3, i32 12)
++  call void @llvm.riscv.fence(i32 1, i32 4)
++  call void @llvm.riscv.fence(i32 4, i32 1)
++  call void @llvm.riscv.fence(i32 12, i32 3)
++  call void @llvm.riscv.fence(i32 0, i32 0)
++  call void @llvm.riscv.zicbom.inval(ptr %p)
++  %v = call i64 @llvm.riscv.lr.d(ptr %p)
++  call void @llvm.riscv.wrs.sto()
++  call void @llvm.riscv.wrs.nto()
++  ret i64 %v
++}
++
++; 6. `-O3` optimization barrier regression:
++;    - Store preceding `cbo.flush` MUST survive DSE (even before overwriting store!).
++;    - Unused-result `lr.d` MUST survive DCE/CSE to arm the reservation for `wrs.sto`!
++; OPT-LABEL: test_o3_preserves_store_before_flush_and_unused_lr:
++; OPT: sd a1, 0(a0)
++; OPT: cbo.flush (a0)
++; OPT: sd a2, 0(a0)
++; OPT: lr.d {{[a-z0-9]+}}, (a0)
++; OPT: wrs.sto
++; OPT: ret
++define void @test_o3_preserves_store_before_flush_and_unused_lr(ptr %p, i64 %v1, i64 %v2) nounwind {
++  store i64 %v1, ptr %p, align 8
++  call void @llvm.riscv.zicbom.flush(ptr %p)
++  store i64 %v2, ptr %p, align 8
++  %unused_res = call i64 @llvm.riscv.lr.d(ptr %p)
++  call void @llvm.riscv.wrs.sto()
++  ret void
++}
++
++!0 = distinct !{!0, !1}
++!1 = !{!"llvm.loop.unroll.disable"}
+-- 
+2.34.1

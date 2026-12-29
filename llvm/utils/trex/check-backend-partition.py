@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
-"""Check the LLVM maintenance split and Tensix stages without building LLVM.
+"""Check the LLVM maintenance split, BDL/Tensix stages, and 5-tier patches without building LLVM.
 
 This structural gate checks source ownership, middle-end freeze boundaries, and
 physical intrinsic reception invariants without configuring or compiling LLVM:
-  - --bosc {absent,present}: verifies BOSC accelerator partition invariants.
+  - BOSC/XBOSC paths and symbols are permanently forbidden across all tiers.
+  - --bdl {absent,l2-clean}: verifies BDLv1-mini (`XBDL`) thin physical
+    reception invariants (`IntrinsicsRISCVXBDL.td`, `RISCVInstrFormatsBDL.td`,
+    `RISCVInstrInfoXBDL.td`, `RISCVInsertWriteVFPCFG.cpp`) with zero
+    middle-end `RISCVBOSCAME` resurrection.
   - --tensix-stage l0-frozen: freezes legacy Tensix middle-end files
     (ContentsGroup, RegisterContents, TensixMOPSequence, auto TensixReplay*,
     Ordinary/SFPU shims, and mlir SymbolTable fork) at --freeze-ref.
@@ -966,6 +970,12 @@ NVPTX_OWNED_PATH_RE = re.compile(
     r"IntrinsicsNVVM\.td|NVVMDialect)"
 )
 BOSC_OWNED_PATH_RE = re.compile(r"(?:BOSC|XBOSC)", re.IGNORECASE)
+BDL_OWNED_PATH_RE = re.compile(
+    r"(?:IntrinsicsRISCVXBDL\.td|RISCVInstrFormatsBDL\.td|"
+    r"RISCVInstrInfoXBDL\.td|RISCVInsertWriteVFPCFG\.cpp|"
+    r"/(?:xbdl|bdl-)[^/]*$)",
+    re.IGNORECASE,
+)
 
 # Full-coverage symbol regexes covering TableGen-generated uppercase/lowercase
 # Feature/Has/has predicates, intrinsic prefixes, generated intrinsic/builtin IDs,
@@ -1025,14 +1035,31 @@ NVPTX_SYM_RE = re.compile(
     r")"
 )
 BOSC_SYM_RE = re.compile(r"(?:(?:Feature|[Hh]as)VendorX?BOSC\w*|\bX?BOSC\w*)", re.IGNORECASE)
+BDL_SYM_RE = re.compile(
+    r"(?:"
+    r"\bint_riscv_bdl_\w*\b|"
+    r"\bIntrinsic::riscv_bdl_\w*\b|"
+    r"\bllvm\.riscv\.bdl\.\w*\b|"
+    r"\bIntrinsicsRISCVXBDL\.td\b|"
+    r"\bRISCVInstrFormatsBDL\.td\b|"
+    r"\bRISCVInstrInfoXBDL\.td\b|"
+    r"\bRISCVInsertWriteVFPCFG\w*\b|"
+    r"\bcreateRISCVInsertWriteVFPCFG\w*\b|"
+    r"\b(?:Feature|[Hh]as)VendorXBDL\w*\b|"
+    r"\bDecoderTableXBDL\w*\b|"
+    r"\bPseudoBDL_\w*\b|"
+    r"\bBDL_(?:DMAC|DMA|EVENT|V|M|ZTT|VSETFPCFG|VBCFG|VSFU|VCVT|VTREDMV)\w*\b|"
+    r"(?<![A-Za-z0-9_])[+-](?i:xbdl(?:dma|evt|ztt|rvv))\b"
+    r")"
+)
 
 
-def check_unified_vendor_series(root):
-    """Verify three-tier unified trex-llvm patch series & Subtarget isolation."""
+def check_unified_vendor_series(root, bdl_mode):
+    """Verify five-tier unified trex-llvm patch series & Subtarget isolation."""
     errors = []
 
-    # 1. Core + all four unified LLVM 24 target families must be present.
-    required_files = (
+    # 1. Core + all unified LLVM 24 target families must be present.
+    required_files = [
         "llvm/include/llvm/IR/IntrinsicsTT.td",
         "llvm/include/llvm/IR/IntrinsicsRISCVTX.td",
         "llvm/lib/Target/RISCV/RISCVInstrInfoXTTTensixBH.td",
@@ -1041,7 +1068,16 @@ def check_unified_vendor_series(root):
         "llvm/lib/Target/NVPTX/NVPTXTargetMachine.cpp",
         "llvm/lib/Object/CMakeLists.txt",
         "llvm/lib/Target/RISCV/MCTargetDesc/RISCVBaseInfo.h",
-    )
+    ]
+    if bdl_mode == "l2-clean":
+        required_files.extend(
+            [
+                "llvm/include/llvm/IR/IntrinsicsRISCVXBDL.td",
+                "llvm/lib/Target/RISCV/RISCVInstrFormatsBDL.td",
+                "llvm/lib/Target/RISCV/RISCVInstrInfoXBDL.td",
+                "llvm/lib/Target/RISCV/RISCVInsertWriteVFPCFG.cpp",
+            ]
+        )
     for rel in required_files:
         if not (root / rel).is_file():
             errors.append(f"Unified trex-llvm required file missing: {rel}")
@@ -1079,17 +1115,25 @@ def check_unified_vendor_series(root):
                         f"LLVMObjectSupport must link ONLY Support, got: {comps}"
                     )
 
-    # 4. Validate three-tier patch directories and namespace isolation.
+    # 4. Validate five-tier patch directories and namespace isolation.
     patches_root = root / "patches"
     core_patches = sorted((patches_root / "core").glob("*.patch"))
     tt_patches = sorted((patches_root / "tenstorrent").glob("*.patch"))
     dayan_patches = sorted((patches_root / "dayan").glob("*.patch"))
+    spacemit_patches = sorted((patches_root / "spacemit").glob("*.patch"))
+    bdl_patches = sorted((patches_root / "bdl").glob("*.patch"))
     if not core_patches:
         errors.append("Missing patches/core/*.patch")
     if not tt_patches:
         errors.append("Missing patches/tenstorrent/*.patch")
     if not dayan_patches:
         errors.append("Missing patches/dayan/*.patch")
+    if not spacemit_patches:
+        errors.append("Missing patches/spacemit/*.patch")
+    if bdl_mode == "l2-clean" and not bdl_patches:
+        errors.append("Missing patches/bdl/*.patch")
+    if bdl_mode == "absent" and bdl_patches:
+        errors.append("Forbidden patches/bdl/*.patch present under --bdl absent")
 
     tier_rules = (
         (
@@ -1099,6 +1143,7 @@ def check_unified_vendor_series(root):
                 TENSIX_OWNED_PATH_RE,
                 DAYAN_OWNED_PATH_RE,
                 SPACEMIT_OWNED_PATH_RE,
+                BDL_OWNED_PATH_RE,
                 NVPTX_OWNED_PATH_RE,
                 BOSC_OWNED_PATH_RE,
             ),
@@ -1106,6 +1151,7 @@ def check_unified_vendor_series(root):
                 TENSIX_SYM_RE,
                 DAYAN_SYM_RE,
                 SPACEMIT_SYM_RE,
+                BDL_SYM_RE,
                 NVPTX_SYM_RE,
                 BOSC_SYM_RE,
             ),
@@ -1114,15 +1160,29 @@ def check_unified_vendor_series(root):
         (
             "tenstorrent",
             tt_patches,
-            (DAYAN_OWNED_PATH_RE, SPACEMIT_OWNED_PATH_RE, NVPTX_OWNED_PATH_RE, BOSC_OWNED_PATH_RE),
-            (DAYAN_SYM_RE, SPACEMIT_SYM_RE, NVPTX_SYM_RE, BOSC_SYM_RE),
+            (DAYAN_OWNED_PATH_RE, SPACEMIT_OWNED_PATH_RE, BDL_OWNED_PATH_RE, NVPTX_OWNED_PATH_RE, BOSC_OWNED_PATH_RE),
+            (DAYAN_SYM_RE, SPACEMIT_SYM_RE, BDL_SYM_RE, NVPTX_SYM_RE, BOSC_SYM_RE),
             False,
         ),
         (
             "dayan",
             dayan_patches,
-            (TENSIX_OWNED_PATH_RE, SPACEMIT_OWNED_PATH_RE, NVPTX_OWNED_PATH_RE, BOSC_OWNED_PATH_RE),
-            (TENSIX_SYM_RE, SPACEMIT_SYM_RE, NVPTX_SYM_RE, BOSC_SYM_RE),
+            (TENSIX_OWNED_PATH_RE, SPACEMIT_OWNED_PATH_RE, BDL_OWNED_PATH_RE, NVPTX_OWNED_PATH_RE, BOSC_OWNED_PATH_RE),
+            (TENSIX_SYM_RE, SPACEMIT_SYM_RE, BDL_SYM_RE, NVPTX_SYM_RE, BOSC_SYM_RE),
+            False,
+        ),
+        (
+            "spacemit",
+            spacemit_patches,
+            (TENSIX_OWNED_PATH_RE, DAYAN_OWNED_PATH_RE, BDL_OWNED_PATH_RE, NVPTX_OWNED_PATH_RE, BOSC_OWNED_PATH_RE),
+            (TENSIX_SYM_RE, DAYAN_SYM_RE, BDL_SYM_RE, NVPTX_SYM_RE, BOSC_SYM_RE),
+            False,
+        ),
+        (
+            "bdl",
+            bdl_patches,
+            (TENSIX_OWNED_PATH_RE, DAYAN_OWNED_PATH_RE, SPACEMIT_OWNED_PATH_RE, NVPTX_OWNED_PATH_RE, BOSC_OWNED_PATH_RE),
+            (TENSIX_SYM_RE, DAYAN_SYM_RE, SPACEMIT_SYM_RE, NVPTX_SYM_RE, BOSC_SYM_RE),
             False,
         ),
     )
@@ -1162,7 +1222,15 @@ def check_unified_vendor_series(root):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--bosc", choices=("absent", "present"), required=True)
+    parser.add_argument(
+        "--bdl",
+        choices=("absent", "l2-clean"),
+        required=True,
+        help=(
+            "Enforce BDLv1-mini (`XBDL`) thin physical reception invariants "
+            "(BOSC/RISCVBOSCAME middle-end files are permanently forbidden)."
+        ),
+    )
     parser.add_argument("--baseline")
     parser.add_argument(
         "--tensix-stage",
@@ -1173,9 +1241,9 @@ def main():
         "--unified-vendor-series",
         action="store_true",
         help=(
-            "Enforce unified trex-llvm three-tier patch isolation "
-            "(patches/{core,tenstorrent,dayan}), RISCV TSFlags guard, "
-            "and LLVMObjectSupport runtime isolation."
+            "Enforce unified trex-llvm five-tier patch isolation "
+            "(patches/{core,tenstorrent,dayan,spacemit,bdl}), RISCV TSFlags "
+            "guard, and LLVMObjectSupport runtime isolation."
         ),
     )
     parser.add_argument(
@@ -1205,33 +1273,51 @@ def main():
     tracked = git(root, "ls-files").splitlines()
     errors = []
     active = [p for p in tracked if (root / p).is_file()]
-    dedicated = [p for p in active if owned(p)]
-    if args.bosc == "absent":
-        errors += [f"BOSC-owned path remains: {p}" for p in dedicated]
+    # Legacy BOSC/RISCVBOSCAME middle-end paths and symbols are permanently forbidden.
+    bosc_dedicated = [p for p in active if owned(p)]
+    errors += [f"Forbidden legacy BOSC-owned path remains: {p}" for p in bosc_dedicated]
+    for path in sorted(SHARED):
+        full = root / path
+        if not full.is_file():
+            if args.tensix_stage in ("l1-slimmed", "l2-clean") and (
+                path.endswith("RISCVRegisterContents.cpp")
+            ):
+                continue
+            errors.append(f"Expected shared file missing: {path}")
+            continue
+        for number, line in enumerate(
+            full.read_text(encoding="utf-8", errors="replace").splitlines(),
+            1,
+        ):
+            if SYMBOL.search(line):
+                errors.append(f"Forbidden legacy BOSC shared seam remains: {path}:{number}")
+
+    bdl_dedicated = [p for p in active if BDL_OWNED_PATH_RE.search(p)]
+    if args.bdl == "absent":
+        errors += [f"BDL-owned path remains under --bdl absent: {p}" for p in bdl_dedicated]
         for path in sorted(SHARED):
             full = root / path
             if not full.is_file():
-                if args.tensix_stage in ("l1-slimmed", "l2-clean") and (
-                    path.endswith("RISCVRegisterContents.cpp")
-                ):
-                    continue
-                errors.append(f"Expected shared file missing: {path}")
                 continue
             for number, line in enumerate(
                 full.read_text(encoding="utf-8", errors="replace").splitlines(),
                 1,
             ):
-                if SYMBOL.search(line):
-                    errors.append(f"BOSC shared seam remains: {path}:{number}")
+                if BDL_SYM_RE.search(line):
+                    errors.append(f"BDL shared seam remains under --bdl absent: {path}:{number}")
     else:
         for path in (
-            "llvm/include/llvm/IR/IntrinsicsRISCVBOSC.td",
-            "llvm/lib/Target/RISCV/RISCVBOSCAME.cpp",
-            "llvm/lib/Target/RISCV/RISCVBOSCBound.cpp",
-            "llvm/test/CodeGen/RISCV/bosc/contents-ame.ll",
+            "llvm/include/llvm/IR/IntrinsicsRISCVXBDL.td",
+            "llvm/lib/Target/RISCV/RISCVInstrFormatsBDL.td",
+            "llvm/lib/Target/RISCV/RISCVInstrInfoXBDL.td",
+            "llvm/lib/Target/RISCV/RISCVInsertWriteVFPCFG.cpp",
+            "llvm/test/MC/RISCV/xbdl-valid.s",
+            "llvm/test/MC/RISCV/xbdl-invalid.s",
+            "llvm/test/CodeGen/RISCV/xbdl-intrinsics-and-bf16.ll",
+            "llvm/test/CodeGen/RISCV/xbdl-invalid-isel.ll",
         ):
-            if path not in dedicated:
-                errors.append(f"BOSC restoration missing: {path}")
+            if not (root / path).is_file():
+                errors.append(f"BDL l2-clean required file missing: {path}")
 
     base_protected = [
         "llvm/lib/Target/NVPTX/NVPTXTargetMachine.cpp",
@@ -1273,7 +1359,7 @@ def main():
         )
 
     if args.unified_vendor_series:
-        errors.extend(check_unified_vendor_series(root))
+        errors.extend(check_unified_vendor_series(root, args.bdl))
 
     if args.baseline:
         baseline = git(
@@ -1283,19 +1369,13 @@ def main():
             root, "diff", "--name-only", args.baseline, "--"
         ).splitlines()
         for path in changed:
-            if path != SELF and path not in SHARED and not owned(path):
+            if path != SELF and path not in SHARED and not owned(path) and not BDL_OWNED_PATH_RE.search(path):
                 errors.append(f"Unrelated baseline change: {path}")
         for path in baseline:
-            if path == SELF or path in SHARED or owned(path):
+            if path == SELF or path in SHARED or owned(path) or BDL_OWNED_PATH_RE.search(path):
                 continue
             if not (root / path).is_file() and not (root / path).is_symlink():
                 errors.append(f"Unrelated baseline file missing: {path}")
-        if args.bosc == "present":
-            errors += [
-                f"Restored tree differs from baseline: {p}"
-                for p in changed
-                if p != SELF
-            ]
     if errors:
         print("\n".join(errors), file=sys.stderr)
         print(f"FAIL: {len(errors)} partition violations", file=sys.stderr)
@@ -1304,8 +1384,8 @@ def main():
         f"; tensix-stage={args.tensix_stage}" if args.tensix_stage else ""
     )
     print(
-        f"PASS: BOSC {args.bosc}{stage_msg}; "
-        "preserved Tensix, RVV, GPU and NVPTX sources"
+        f"PASS: BOSC absent; BDL {args.bdl}{stage_msg}; "
+        "preserved Tensix, Dayan, SpacemiT, RVV, GPU and NVPTX sources"
     )
     if args.baseline:
         print(f"PASS: unrelated files unchanged from {args.baseline}")

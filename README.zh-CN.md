@@ -11,16 +11,18 @@
 
 > **代码生成两分边界**：全部 LLVM 24 后端统一走 `DirectCoreLLVM`（Architecture A），彻底消除重复 `vendor-llvm` 构建与巨型 `DSO 2` Wheel；`trex-core` 永久保留零 LLVM 依赖的 `trexbc`（Architecture B），专门服务于 C++20 / CUDA / OpenCL / Metal 源码生成后端以及非 LLVM / 异构版本外部工具链。
 
-## 溯源信息与三段式隔离补丁栈
+## 溯源信息与五段式隔离补丁栈
 
 上游锁定基线 `e2aaada9f5611e3a92b26145127afa7e32e1b1c9` 之上的全部增量均以严格有序、命名空间与 `SubtargetFeature` 双重隔离的 `git format-patch` 序列存档于 [`patches/`](patches/maintenance.md)：
 
 | 补丁层级 | 文件编号 | 范围与隔离边界 |
 | :--- | :--- | :--- |
-| **`patches/core/`** | `0001..0004` | CMake/TableGen depfile 恢复（`0001`）、纯运行时 `LLVMObjectSupport` 拆分与 `check-backend-partition.py`（`0002`）、`PreserveIterations` / `RegAllocFast` `BUNDLE` / RISC-V `Zaamo` / 最小 MLIR 钩子（`0003`）以及统一分区检查脚本 v2（`0004`）。**零厂商 Intrinsic。** |
+| **`patches/core/`** | `0001..0004` | CMake/TableGen depfile 恢复（`0001`）、纯运行时 `LLVMObjectSupport` 拆分与 `check-backend-partition.py`（`0002`）、`PreserveIterations` / `RegAllocFast` `BUNDLE` / RISC-V `Zaamo` / 最小 MLIR 钩子（`0003`）以及五段式分区检查脚本（`0004`，`--bdl {absent,l2-clean}`）。**零厂商 Intrinsic。** |
 | **`patches/tenstorrent/`** | `0101..0106` | Tenstorrent Wormhole B0（`+xtttensixwh`）与 Blackhole（`+xtttensixbh`）RISC-V MC/反汇编、双代 `@llvm.tt.{wh,bh}.*`（`IntrinsicsTT.td`）、Bound Lowering、结构化 Replay 与 Hazard 校验器。 |
 | **`patches/dayan/`** | `0201..0202` | OpenDayan `RVTNG v2`（`+tx*`/`+ztx*`）64-bit RISC-V MC/反汇编/Clang 内建、`IntrinsicsRISCVTX.td`、`RISCVInstrRVT.td` 与 8 字节对齐 `TSFlags`（含 `static_assert(Requires64BitAlignmentShift < 64)` 守卫）。 |
-| **零补丁上游目标** | `0` 补丁 | NVIDIA Hopper `sm_90a`（`NVPTX`）、SpacemiT K3 `spacemit-a100`（`RISCV` + 上游 `XSMTVDotII`）与 BDLv1-mini（`RISCV` 内联 `.insn`）直接复用上游 LLVM 24。 |
+| **`patches/spacemit/`** | `0401` | SpacemiT K3 `spacemit-a100` 调度模型与类型化 `XSMT`（`@llvm.riscv.smt.*`）Intrinsic 及 ISel。 |
+| **`patches/bdl/`** | `0301..0302` | BDLv1-mini（`-mcpu=bdl-v1-mini`、`+xbdldma/+xbdlevt/+xbdlztt/+xbdlrvv`）D1–D6 MC/反汇编/Intrinsic（`IntrinsicsRISCVXBDL.td`、`RISCVInstrInfoXBDL.td`）、PreEmit 原子束展开、原生 `VLEN=256` `bf16` SelectionDAG 合法化与 4-bit 逐位格 `RISCVInsertWriteVFPCFGPass`。 |
+| **零补丁上游目标** | `0` 补丁 | NVIDIA Hopper `sm_90a`（`NVPTX`）直接复用上游 LLVM 24。 |
 
 ## 隔离与复放门禁
 
@@ -28,7 +30,7 @@
 
 ```bash
 python3 llvm/utils/trex/check-backend-partition.py \
-  --bosc absent --tensix-stage l2-clean --unified-vendor-series
+  --bdl l2-clean --tensix-stage l2-clean --unified-vendor-series
 ```
 
 完整的 detached `git am` 零差异复放验证与上游 Rebase 规范见 [`patches/maintenance.md`](patches/maintenance.md)。
