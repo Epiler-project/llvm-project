@@ -1,0 +1,636 @@
+From 1739dd0be7c2dddb2d0c021332141cffa5bb999e Mon Sep 17 00:00:00 2001
+From: Shihao Gao <1574987177@qq.com>
+Date: Tue, 29 Dec 2026 17:21:39 +0000
+Subject: [PATCH] feat(xbdl): add PreEmit atomic sync-poll pseudos for DMA
+ status/group wait and CPU/RVV/RVM events
+
+---
+ llvm/include/llvm/IR/IntrinsicsRISCVXBDL.td   |  33 ++
+ .../Target/RISCV/RISCVExpandPseudoPreEmit.cpp | 297 ++++++++++++++++++
+ llvm/lib/Target/RISCV/RISCVISelDAGToDAG.cpp   |  74 ++++-
+ llvm/lib/Target/RISCV/RISCVInstrInfo.cpp      |  10 +
+ llvm/lib/Target/RISCV/RISCVInstrInfoXBDL.td   |  37 ++-
+ .../CodeGen/RISCV/xbdl-intrinsics-and-bf16.ll |  34 ++
+ 6 files changed, 481 insertions(+), 4 deletions(-)
+
+diff --git a/llvm/include/llvm/IR/IntrinsicsRISCVXBDL.td b/llvm/include/llvm/IR/IntrinsicsRISCVXBDL.td
+index ec10ae4ed337..f4da6ec13839 100644
+--- a/llvm/include/llvm/IR/IntrinsicsRISCVXBDL.td
++++ b/llvm/include/llvm/IR/IntrinsicsRISCVXBDL.td
+@@ -72,6 +72,23 @@ let TargetPrefix = "riscv" in {
+                 [IntrHasSideEffects, IntrNoDuplicate, IntrConvergent,
+                  ImmArg<ArgIndex<0>>, ImmArg<ArgIndex<1>>, ImmArg<ArgIndex<2>>]>;
+ 
++  // Atomic PreEmit checked DMA status poll loop:
++  //   (has_guard: i32 {0,1}, guard: i64, ch_mask: i32 {1,2,3},
++  //    max_iters: i64, trap_on_err: i32 {0,1}) -> final DMA_STATUS (i64)
++  // Expanded in RISCVExpandPseudoPreEmit so -O3 CFG passes and RegAlloc never
++  // delete, duplicate, tail-merge, or stack-spill DMA_STATUS error/BUSY/DONE masks.
++  def int_riscv_bdl_dma_poll_status :
++      Intrinsic<[llvm_i64_ty],
++                [llvm_i32_ty, llvm_i64_ty, llvm_i32_ty, llvm_i64_ty, llvm_i32_ty],
++                [IntrHasSideEffects, IntrNoDuplicate, IntrConvergent,
++                 ImmArg<ArgIndex<0>>, ImmArg<ArgIndex<2>>, ImmArg<ArgIndex<4>>]>;
++
++  // Atomic PreEmit checked DMA group wait (`bdl.dma.g.wait` + `srli 16` + trap).
++  def int_riscv_bdl_dma_g_wait_checked :
++      Intrinsic<[llvm_i64_ty], [llvm_i32_ty],
++                [IntrHasSideEffects, IntrNoDuplicate, IntrConvergent,
++                 ImmArg<ArgIndex<0>>]>;
++
+   //===--------------------------------------------------------------------===//
+   // D2-D4: Hardware Event Intrinsics (`0x0B, f3=001/010/011`, `+xbdlevt`)
+   //===--------------------------------------------------------------------===//
+@@ -85,6 +102,12 @@ let TargetPrefix = "riscv" in {
+       Intrinsic<[llvm_i64_ty], [llvm_i32_ty],
+                 [IntrHasSideEffects, ImmArg<ArgIndex<0>>]>;
+ 
++  // Atomic PreEmit CPU monotonic event count poll (`bdl.event.count.r` + `bltu`).
++  def int_riscv_bdl_event_cpu_poll_ge :
++      Intrinsic<[], [llvm_i32_ty, llvm_i64_ty],
++                [IntrHasSideEffects, IntrNoDuplicate, IntrConvergent,
++                 ImmArg<ArgIndex<0>>]>;
++
+   // D3: RVV Event
+   def int_riscv_bdl_rvv_inquire_master_id :
+       Intrinsic<[llvm_i64_ty], [llvm_i32_ty],
+@@ -95,6 +118,11 @@ let TargetPrefix = "riscv" in {
+                 [IntrHasSideEffects, IntrNoDuplicate, IntrConvergent,
+                  ImmArg<ArgIndex<0>>]>;
+ 
++  def int_riscv_bdl_rvv_inquire_and_arrive_dyn :
++      Intrinsic<[], [llvm_i32_ty, llvm_i64_ty],
++                [IntrHasSideEffects, IntrNoDuplicate, IntrConvergent,
++                 ImmArg<ArgIndex<0>>]>;
++
+   def int_riscv_bdl_rvv_wfe :
+       Intrinsic<[], [llvm_i32_ty, llvm_i64_ty],
+                 [IntrHasSideEffects, ImmArg<ArgIndex<0>>]>;
+@@ -108,6 +136,11 @@ let TargetPrefix = "riscv" in {
+       Intrinsic<[], [llvm_i32_ty],
+                 [IntrHasSideEffects, ImmArg<ArgIndex<0>>]>;
+ 
++  def int_riscv_bdl_rvm_arrive_dyn :
++      Intrinsic<[], [llvm_i32_ty, llvm_i64_ty],
++                [IntrHasSideEffects, IntrNoDuplicate, IntrConvergent,
++                 ImmArg<ArgIndex<0>>]>;
++
+   def int_riscv_bdl_rvm_wfe :
+       Intrinsic<[], [llvm_i32_ty, llvm_i64_ty],
+                 [IntrHasSideEffects, ImmArg<ArgIndex<0>>]>;
+diff --git a/llvm/lib/Target/RISCV/RISCVExpandPseudoPreEmit.cpp b/llvm/lib/Target/RISCV/RISCVExpandPseudoPreEmit.cpp
+index b6e8e9996876..dcba2d82bfa4 100644
+--- a/llvm/lib/Target/RISCV/RISCVExpandPseudoPreEmit.cpp
++++ b/llvm/lib/Target/RISCV/RISCVExpandPseudoPreEmit.cpp
+@@ -62,6 +62,10 @@ class RISCVExpandPseudoPreEmitImpl final : public RISCVExpandPseudoImplBase {
+ 
+   bool expandBDLAtomicBundle(MachineBasicBlock &MBB,
+                              MachineBasicBlock::iterator MBBI) const;
++
++  bool expandBDLSyncPollPseudo(MachineBasicBlock &MBB,
++                               MachineBasicBlock::iterator MBBI,
++                               MachineBasicBlock::iterator &NextMBBI) const;
+ };
+ 
+ class RISCVExpandPseudoPreEmitLegacy : public MachineFunctionPass {
+@@ -182,6 +186,12 @@ bool RISCVExpandPseudoPreEmitImpl::expandMI(
+   case RISCV::PseudoBDL_RVM_CLEAR_FENCE:
+   case RISCV::PseudoBDL_RVM_INQUIRE_PHASE:
+     return expandBDLAtomicBundle(MBB, MBBI);
++  case RISCV::PseudoBDL_DMA_POLL_STATUS:
++  case RISCV::PseudoBDL_DMA_G_WAIT_CHECKED:
++  case RISCV::PseudoBDL_EVENT_CPU_POLL_GE:
++  case RISCV::PseudoBDL_RVV_INQUIRE_ARRIVE_DYN:
++  case RISCV::PseudoBDL_RVM_ARRIVE_DYN:
++    return expandBDLSyncPollPseudo(MBB, MBBI, NextMBBI);
+   }
+ 
+   return false;
+@@ -728,6 +738,293 @@ bool RISCVExpandPseudoPreEmitImpl::expandBDLAtomicBundle(
+   return true;
+ }
+ 
++bool RISCVExpandPseudoPreEmitImpl::expandBDLSyncPollPseudo(
++    MachineBasicBlock &MBB, MachineBasicBlock::iterator MBBI,
++    MachineBasicBlock::iterator &NextMBBI) const {
++  MachineFunction *MF = MBB.getParent();
++  MachineInstr &MI = *MBBI;
++  const DebugLoc &DL = MI.getDebugLoc();
++  const unsigned Opc = MI.getOpcode();
++
++  SmallVector<MachineBasicBlock *, 8> NewBBs;
++  auto makeBB = [&]() -> MachineBasicBlock * {
++    auto *BB = MF->CreateMachineBasicBlock(MBB.getBasicBlock());
++    NewBBs.push_back(BB);
++    return BB;
++  };
++  auto insertNewBBsAndSpliceCont = [&](MachineBasicBlock *ContBB) {
++    MachineFunction::iterator InsertPt = std::next(MBB.getIterator());
++    for (MachineBasicBlock *BB : NewBBs)
++      MF->insert(InsertPt, BB);
++    ContBB->splice(ContBB->end(), &MBB, std::next(MBBI), MBB.end());
++    ContBB->transferSuccessors(&MBB);
++  };
++  auto finalizeExpansion = [&]() {
++    NextMBBI = MBB.end();
++    MI.eraseFromParent();
++    LivePhysRegs LiveRegs;
++    for (int Pass = 0; Pass < 2; ++Pass) {
++      for (MachineBasicBlock *BB : llvm::reverse(NewBBs)) {
++        BB->clearLiveIns();
++        computeAndAddLiveIns(LiveRegs, *BB);
++      }
++    }
++  };
++
++  if (Opc == RISCV::PseudoBDL_DMA_POLL_STATUS) {
++    const Register Rd = MI.getOperand(0).getReg();
++    const Register Tmp1 = MI.getOperand(1).getReg();
++    const Register Tmp2 = MI.getOperand(2).getReg();
++    const bool HasGuard = MI.getOperand(3).getImm() != 0;
++    const Register Guard = MI.getOperand(4).getReg();
++    const uint64_t ChMask = MI.getOperand(5).getImm();
++    const Register MaxIters = MI.getOperand(6).getReg();
++    const bool TrapOnErr = MI.getOperand(7).getImm() != 0;
++
++    MachineBasicBlock *PollHeadBB = makeBB();
++    MachineBasicBlock *CheckErrBB = HasGuard ? makeBB() : nullptr;
++    MachineBasicBlock *CheckBusyBB = makeBB();
++    MachineBasicBlock *CheckDone0BB = makeBB();
++    MachineBasicBlock *CheckDone1BB = (ChMask == 3u) ? makeBB() : nullptr;
++    MachineBasicBlock *RetryBB = makeBB();
++    MachineBasicBlock *TrapBB = TrapOnErr ? makeBB() : nullptr;
++    MachineBasicBlock *GuardZeroBB = HasGuard ? makeBB() : nullptr;
++    MachineBasicBlock *ContBB = makeBB();
++    MachineBasicBlock *ErrTarget = TrapOnErr ? TrapBB : ContBB;
++
++    insertNewBBsAndSpliceCont(ContBB);
++
++    // Initialize bounded countdown and fall unconditionally into PollHeadBB so
++    // `bdl.dmac.csrr Rd, 0x12` (pure RO CSR read) strictly dominates ContBB even
++    // when HasGuard == true (required by Step-8 1:N bundle CFG dominance).
++    BuildMI(MBB, MBBI, DL, TII->get(RISCV::ADDI), Tmp2)
++        .addReg(MaxIters)
++        .addImm(0);
++    MBB.addSuccessor(PollHeadBB);
++
++    // PollHeadBB: read DMA_STATUS; if HasGuard && Guard == 0, exit immediately
++    // via GuardZeroBB (returning 0) without error/BUSY/DONE checks or spinning.
++    BuildMI(PollHeadBB, DL, TII->get(RISCV::BDL_DMAC_CSRR), Rd).addImm(0x12);
++    MachineBasicBlock *ErrBlk = PollHeadBB;
++    if (HasGuard) {
++      BuildMI(PollHeadBB, DL, TII->get(RISCV::BEQ))
++          .addReg(Guard)
++          .addReg(RISCV::X0)
++          .addMBB(GuardZeroBB);
++      PollHeadBB->addSuccessor(GuardZeroBB);
++      PollHeadBB->addSuccessor(CheckErrBB);
++      ErrBlk = CheckErrBB;
++    }
++
++    // Check mandatory error mask 0x40084008.
++    BuildMI(ErrBlk, DL, TII->get(RISCV::LUI), Tmp1).addImm(0x40084);
++    BuildMI(ErrBlk, DL, TII->get(RISCV::ADDI), Tmp1)
++        .addReg(Tmp1)
++        .addImm(0x8);
++    BuildMI(ErrBlk, DL, TII->get(RISCV::AND), Tmp1).addReg(Rd).addReg(Tmp1);
++    BuildMI(ErrBlk, DL, TII->get(RISCV::BNE))
++        .addReg(Tmp1)
++        .addReg(RISCV::X0)
++        .addMBB(ErrTarget);
++    ErrBlk->addSuccessor(ErrTarget);
++    ErrBlk->addSuccessor(CheckBusyBB);
++
++    // CheckBusyBB: verify channel BUSY == 0.
++    if (ChMask == 1u) {
++      BuildMI(CheckBusyBB, DL, TII->get(RISCV::ANDI), Tmp1)
++          .addReg(Rd)
++          .addImm(0x2);
++    } else if (ChMask == 2u) {
++      BuildMI(CheckBusyBB, DL, TII->get(RISCV::LUI), Tmp1).addImm(0x20);
++      BuildMI(CheckBusyBB, DL, TII->get(RISCV::AND), Tmp1)
++          .addReg(Rd)
++          .addReg(Tmp1);
++    } else {
++      BuildMI(CheckBusyBB, DL, TII->get(RISCV::LUI), Tmp1).addImm(0x20);
++      BuildMI(CheckBusyBB, DL, TII->get(RISCV::ADDI), Tmp1)
++          .addReg(Tmp1)
++          .addImm(0x2);
++      BuildMI(CheckBusyBB, DL, TII->get(RISCV::AND), Tmp1)
++          .addReg(Rd)
++          .addReg(Tmp1);
++    }
++    BuildMI(CheckBusyBB, DL, TII->get(RISCV::BNE))
++        .addReg(Tmp1)
++        .addReg(RISCV::X0)
++        .addMBB(RetryBB);
++    CheckBusyBB->addSuccessor(RetryBB);
++    CheckBusyBB->addSuccessor(CheckDone0BB);
++
++    // CheckDone0BB (+ CheckDone1BB when ChMask == 3): verify DONE == 1.
++    if (ChMask == 1u) {
++      BuildMI(CheckDone0BB, DL, TII->get(RISCV::ANDI), Tmp1)
++          .addReg(Rd)
++          .addImm(0x4);
++      BuildMI(CheckDone0BB, DL, TII->get(RISCV::BNE))
++          .addReg(Tmp1)
++          .addReg(RISCV::X0)
++          .addMBB(ContBB);
++      CheckDone0BB->addSuccessor(ContBB);
++      CheckDone0BB->addSuccessor(RetryBB);
++    } else if (ChMask == 2u) {
++      BuildMI(CheckDone0BB, DL, TII->get(RISCV::LUI), Tmp1).addImm(0x40);
++      BuildMI(CheckDone0BB, DL, TII->get(RISCV::AND), Tmp1)
++          .addReg(Rd)
++          .addReg(Tmp1);
++      BuildMI(CheckDone0BB, DL, TII->get(RISCV::BNE))
++          .addReg(Tmp1)
++          .addReg(RISCV::X0)
++          .addMBB(ContBB);
++      CheckDone0BB->addSuccessor(ContBB);
++      CheckDone0BB->addSuccessor(RetryBB);
++    } else {
++      BuildMI(CheckDone0BB, DL, TII->get(RISCV::ANDI), Tmp1)
++          .addReg(Rd)
++          .addImm(0x4);
++      BuildMI(CheckDone0BB, DL, TII->get(RISCV::BEQ))
++          .addReg(Tmp1)
++          .addReg(RISCV::X0)
++          .addMBB(RetryBB);
++      CheckDone0BB->addSuccessor(RetryBB);
++      CheckDone0BB->addSuccessor(CheckDone1BB);
++
++      BuildMI(CheckDone1BB, DL, TII->get(RISCV::LUI), Tmp1).addImm(0x40);
++      BuildMI(CheckDone1BB, DL, TII->get(RISCV::AND), Tmp1)
++          .addReg(Rd)
++          .addReg(Tmp1);
++      BuildMI(CheckDone1BB, DL, TII->get(RISCV::BNE))
++          .addReg(Tmp1)
++          .addReg(RISCV::X0)
++          .addMBB(ContBB);
++      CheckDone1BB->addSuccessor(ContBB);
++      CheckDone1BB->addSuccessor(RetryBB);
++    }
++
++    // RetryBB: bounded countdown.
++    BuildMI(RetryBB, DL, TII->get(RISCV::ADDI), Tmp2).addReg(Tmp2).addImm(-1);
++    BuildMI(RetryBB, DL, TII->get(RISCV::BNE))
++        .addReg(Tmp2)
++        .addReg(RISCV::X0)
++        .addMBB(PollHeadBB);
++    if (!TrapOnErr && HasGuard) {
++      // Jump over GuardZeroBB so a timeout returns the real status instead of 0.
++      BuildMI(RetryBB, DL, TII->get(RISCV::PseudoBR)).addMBB(ContBB);
++    }
++    RetryBB->addSuccessor(PollHeadBB);
++    RetryBB->addSuccessor(ErrTarget);
++
++    if (TrapOnErr) {
++      BuildMI(TrapBB, DL, TII->get(RISCV::EBREAK));
++      if (HasGuard) {
++        // Jump over GuardZeroBB cleanly into ContBB so DecodedFunctionCFG sees
++        // TrapBB strictly reaching ContBB without executing GuardZeroBB.
++        BuildMI(TrapBB, DL, TII->get(RISCV::PseudoBR)).addMBB(ContBB);
++      }
++      TrapBB->addSuccessor(ContBB);
++    }
++
++    if (HasGuard) {
++      BuildMI(GuardZeroBB, DL, TII->get(RISCV::ADDI), Rd)
++          .addReg(RISCV::X0)
++          .addImm(0);
++      GuardZeroBB->addSuccessor(ContBB);
++    }
++
++    finalizeExpansion();
++    return true;
++  }
++
++  if (Opc == RISCV::PseudoBDL_DMA_G_WAIT_CHECKED) {
++    const Register Rd = MI.getOperand(0).getReg();
++    const Register Tmp1 = MI.getOperand(1).getReg();
++    const int64_t Gid = MI.getOperand(2).getImm();
++
++    MachineBasicBlock *TrapBB = makeBB();
++    MachineBasicBlock *ContBB = makeBB();
++    insertNewBBsAndSpliceCont(ContBB);
++
++    BuildMI(MBB, MBBI, DL, TII->get(RISCV::BDL_DMA_G_WAIT), Rd).addImm(Gid);
++    BuildMI(MBB, MBBI, DL, TII->get(RISCV::SRLI), Tmp1).addReg(Rd).addImm(16);
++    BuildMI(MBB, MBBI, DL, TII->get(RISCV::BEQ))
++        .addReg(Tmp1)
++        .addReg(RISCV::X0)
++        .addMBB(ContBB);
++    MBB.addSuccessor(ContBB);
++    MBB.addSuccessor(TrapBB);
++
++    BuildMI(TrapBB, DL, TII->get(RISCV::EBREAK));
++    TrapBB->addSuccessor(ContBB);
++
++    finalizeExpansion();
++    return true;
++  }
++
++  if (Opc == RISCV::PseudoBDL_EVENT_CPU_POLL_GE) {
++    const Register Tmp1 = MI.getOperand(0).getReg();
++    const int64_t Eid = MI.getOperand(1).getImm();
++    const Register ExpCnt = MI.getOperand(2).getReg();
++
++    MachineBasicBlock *PollBB = makeBB();
++    MachineBasicBlock *ContBB = makeBB();
++    insertNewBBsAndSpliceCont(ContBB);
++
++    MBB.addSuccessor(PollBB);
++
++    BuildMI(PollBB, DL, TII->get(RISCV::BDL_EVENT_COUNT_R), Tmp1).addImm(Eid);
++    BuildMI(PollBB, DL, TII->get(RISCV::BLTU))
++        .addReg(Tmp1)
++        .addReg(ExpCnt)
++        .addMBB(PollBB);
++    PollBB->addSuccessor(PollBB);
++    PollBB->addSuccessor(ContBB);
++
++    finalizeExpansion();
++    return true;
++  }
++
++  if (Opc == RISCV::PseudoBDL_RVV_INQUIRE_ARRIVE_DYN ||
++      Opc == RISCV::PseudoBDL_RVM_ARRIVE_DYN) {
++    const Register Tmp1 = MI.getOperand(0).getReg();
++    const int64_t Eid = MI.getOperand(1).getImm();
++    const Register Cnt = MI.getOperand(2).getReg();
++
++    MachineBasicBlock *InitBB = makeBB();
++    MachineBasicBlock *LoopBB = makeBB();
++    MachineBasicBlock *ContBB = makeBB();
++    insertNewBBsAndSpliceCont(ContBB);
++
++    BuildMI(MBB, MBBI, DL, TII->get(RISCV::BEQ))
++        .addReg(Cnt)
++        .addReg(RISCV::X0)
++        .addMBB(ContBB);
++    MBB.addSuccessor(ContBB);
++    MBB.addSuccessor(InitBB);
++
++    BuildMI(InitBB, DL, TII->get(RISCV::ADDI), Tmp1).addReg(Cnt).addImm(0);
++    InitBB->addSuccessor(LoopBB);
++
++    if (Opc == RISCV::PseudoBDL_RVV_INQUIRE_ARRIVE_DYN) {
++      BuildMI(LoopBB, DL, TII->get(RISCV::BDL_V_INQUIRE), RISCV::X0)
++          .addImm(Eid);
++      BuildMI(LoopBB, DL, TII->get(RISCV::BDL_V_ARRIVE)).addImm(Eid);
++    } else {
++      BuildMI(LoopBB, DL, TII->get(RISCV::BDL_M_ARRIVE)).addImm(Eid);
++    }
++    BuildMI(LoopBB, DL, TII->get(RISCV::ADDI), Tmp1).addReg(Tmp1).addImm(-1);
++    BuildMI(LoopBB, DL, TII->get(RISCV::BNE))
++        .addReg(Tmp1)
++        .addReg(RISCV::X0)
++        .addMBB(LoopBB);
++    LoopBB->addSuccessor(LoopBB);
++    LoopBB->addSuccessor(ContBB);
++
++    finalizeExpansion();
++    return true;
++  }
++
++  llvm_unreachable("Unexpected BDL sync-poll pseudo");
++}
++
+ char RISCVExpandPseudoPreEmitLegacy::ID = 0;
+ 
+ INITIALIZE_PASS(RISCVExpandPseudoPreEmitLegacy, "riscv-expand-pseudo-pre-emit",
+diff --git a/llvm/lib/Target/RISCV/RISCVISelDAGToDAG.cpp b/llvm/lib/Target/RISCV/RISCVISelDAGToDAG.cpp
+index 6517ec1b0227..f6b61968fc78 100644
+--- a/llvm/lib/Target/RISCV/RISCVISelDAGToDAG.cpp
++++ b/llvm/lib/Target/RISCV/RISCVISelDAGToDAG.cpp
+@@ -5363,18 +5363,54 @@ bool RISCVDAGToDAGISel::selectBDLIntrinsic(SDNode *Node) {
+ 
+   if (Opc == ISD::INTRINSIC_W_CHAIN) {
+     unsigned IntNo = Node->getConstantOperandVal(1);
++    SDValue Chain = Node->getOperand(0);
+     if (IntNo == Intrinsic::riscv_bdl_dmac_csrr) {
+       if (!Subtarget->hasVendorXBDLDMA() || !Subtarget->is64Bit())
+         report_fatal_error("bdl.dmac.csrr requires RV64 +xbdldma");
+       uint64_t Id = Node->getConstantOperandVal(2);
+       if (Id > 0x12)
+         report_fatal_error("bdl.dmac.csrr CSR id out of range [0, 0x12]");
+-      SDValue Ops[] = {CurDAG->getTargetConstant(Id, DL, XLenVT),
+-                       Node->getOperand(0)};
++      SDValue Ops[] = {CurDAG->getTargetConstant(Id, DL, XLenVT), Chain};
+       ReplaceNode(Node, CurDAG->getMachineNode(RISCV::BDL_DMAC_CSRR, DL,
+                                                Node->getVTList(), Ops));
+       return true;
+     }
++    if (IntNo == Intrinsic::riscv_bdl_dma_poll_status) {
++      if (!Subtarget->hasVendorXBDLDMA() || !Subtarget->is64Bit())
++        report_fatal_error("bdl.dma.poll.status requires RV64 +xbdldma");
++      uint64_t HasGuard = Node->getConstantOperandVal(2);
++      SDValue Guard = Node->getOperand(3);
++      uint64_t ChMask = Node->getConstantOperandVal(4);
++      SDValue MaxIters = Node->getOperand(5);
++      uint64_t TrapOnErr = Node->getConstantOperandVal(6);
++      if (HasGuard > 1 || ChMask < 1 || ChMask > 3 || TrapOnErr > 1)
++        report_fatal_error("Invalid bdl.dma.poll.status immediate arguments");
++      SDValue Ops[] = {CurDAG->getTargetConstant(HasGuard, DL, XLenVT), Guard,
++                       CurDAG->getTargetConstant(ChMask, DL, XLenVT), MaxIters,
++                       CurDAG->getTargetConstant(TrapOnErr, DL, XLenVT), Chain};
++      SDNode *MN = CurDAG->getMachineNode(
++          RISCV::PseudoBDL_DMA_POLL_STATUS, DL,
++          CurDAG->getVTList(XLenVT, XLenVT, XLenVT, MVT::Other), Ops);
++      ReplaceUses(SDValue(Node, 0), SDValue(MN, 0));
++      ReplaceUses(SDValue(Node, 1), SDValue(MN, 3));
++      CurDAG->RemoveDeadNode(Node);
++      return true;
++    }
++    if (IntNo == Intrinsic::riscv_bdl_dma_g_wait_checked) {
++      if (!Subtarget->hasVendorXBDLDMA() || !Subtarget->is64Bit())
++        report_fatal_error("bdl.dma.g.wait.checked requires RV64 +xbdldma");
++      uint64_t Gid = Node->getConstantOperandVal(2);
++      if (Gid > 15)
++        report_fatal_error("bdl.dma.g.wait.checked gid out of range [0, 15]");
++      SDValue Ops[] = {CurDAG->getTargetConstant(Gid, DL, XLenVT), Chain};
++      SDNode *MN = CurDAG->getMachineNode(
++          RISCV::PseudoBDL_DMA_G_WAIT_CHECKED, DL,
++          CurDAG->getVTList(XLenVT, XLenVT, MVT::Other), Ops);
++      ReplaceUses(SDValue(Node, 0), SDValue(MN, 0));
++      ReplaceUses(SDValue(Node, 1), SDValue(MN, 2));
++      CurDAG->RemoveDeadNode(Node);
++      return true;
++    }
+     return false;
+   }
+ 
+@@ -5425,6 +5461,40 @@ bool RISCVDAGToDAGISel::selectBDLIntrinsic(SDNode *Node) {
+                                                Node->getVTList(), Ops));
+       return true;
+     }
++    case Intrinsic::riscv_bdl_event_cpu_poll_ge: {
++      if (!Subtarget->hasVendorXBDLEvt() || !Subtarget->is64Bit())
++        report_fatal_error("bdl.event.cpu.poll.ge requires RV64 +xbdlevt");
++      uint64_t Eid = Node->getConstantOperandVal(2);
++      if (Eid > 63)
++        report_fatal_error("bdl.event.cpu.poll.ge eid out of range [0, 63]");
++      SDValue Ops[] = {CurDAG->getTargetConstant(Eid, DL, XLenVT),
++                       Node->getOperand(3), Chain};
++      SDNode *MN = CurDAG->getMachineNode(
++          RISCV::PseudoBDL_EVENT_CPU_POLL_GE, DL,
++          CurDAG->getVTList(XLenVT, MVT::Other), Ops);
++      ReplaceUses(SDValue(Node, 0), SDValue(MN, 1));
++      CurDAG->RemoveDeadNode(Node);
++      return true;
++    }
++    case Intrinsic::riscv_bdl_rvv_inquire_and_arrive_dyn:
++    case Intrinsic::riscv_bdl_rvm_arrive_dyn: {
++      if (!Subtarget->hasVendorXBDLEvt() || !Subtarget->is64Bit())
++        report_fatal_error("bdl.{rvv,rvm}.arrive.dyn requires RV64 +xbdlevt");
++      uint64_t Eid = Node->getConstantOperandVal(2);
++      if (Eid > 63)
++        report_fatal_error("bdl.{rvv,rvm}.arrive.dyn eid out of range [0, 63]");
++      unsigned PseudoOpc =
++          (IntNo == Intrinsic::riscv_bdl_rvv_inquire_and_arrive_dyn)
++              ? RISCV::PseudoBDL_RVV_INQUIRE_ARRIVE_DYN
++              : RISCV::PseudoBDL_RVM_ARRIVE_DYN;
++      SDValue Ops[] = {CurDAG->getTargetConstant(Eid, DL, XLenVT),
++                       Node->getOperand(3), Chain};
++      SDNode *MN = CurDAG->getMachineNode(
++          PseudoOpc, DL, CurDAG->getVTList(XLenVT, MVT::Other), Ops);
++      ReplaceUses(SDValue(Node, 0), SDValue(MN, 1));
++      CurDAG->RemoveDeadNode(Node);
++      return true;
++    }
+     case Intrinsic::riscv_bdl_dma_launch_bundle: {
+       if (!Subtarget->hasVendorXBDLDMA() || !Subtarget->is64Bit())
+         report_fatal_error("bdl.dma.launch.bundle requires RV64 +xbdldma");
+diff --git a/llvm/lib/Target/RISCV/RISCVInstrInfo.cpp b/llvm/lib/Target/RISCV/RISCVInstrInfo.cpp
+index 80efd3288352..1a3db56f3bc2 100644
+--- a/llvm/lib/Target/RISCV/RISCVInstrInfo.cpp
++++ b/llvm/lib/Target/RISCV/RISCVInstrInfo.cpp
+@@ -2198,6 +2198,16 @@ unsigned RISCVInstrInfo::getInstSizeInBytes(const MachineInstr &MI) const {
+   }
+ 
+   switch (Opcode) {
++  case RISCV::PseudoBDL_DMA_POLL_STATUS: {
++    uint64_t HasGuard = MI.getOperand(3).getImm();
++    uint64_t ChMask = MI.getOperand(5).getImm();
++    uint64_t TrapOnErr = MI.getOperand(7).getImm();
++    unsigned N = 1u + 5u + (HasGuard ? 4u : 0u) +
++                 (ChMask == 1u ? 2u : (ChMask == 2u ? 3u : 4u)) +
++                 (ChMask == 1u ? 2u : (ChMask == 2u ? 3u : 5u)) + 2u +
++                 (TrapOnErr ? 1u : 0u);
++    return 4u * N;
++  }
+   case RISCV::PseudoMV_FPR16INX:
+   case RISCV::PseudoMV_FPR32INX:
+   case RISCV::PseudoClearGPR:
+diff --git a/llvm/lib/Target/RISCV/RISCVInstrInfoXBDL.td b/llvm/lib/Target/RISCV/RISCVInstrInfoXBDL.td
+index 1ae71c01ca47..f892a4e2d077 100644
+--- a/llvm/lib/Target/RISCV/RISCVInstrInfoXBDL.td
++++ b/llvm/lib/Target/RISCV/RISCVInstrInfoXBDL.td
+@@ -393,7 +393,8 @@ let Predicates = [HasVendorXBDLRVV, IsRV64] in {
+ // getInstSizeInBytes invariant holds strictly after post-RA scheduling.
+ //===----------------------------------------------------------------------===//
+ 
+-let isPseudo = 1, isCodeGenOnly = 1, hasSideEffects = 1, isConvergent = 1 in {
++let isPseudo = 1, isCodeGenOnly = 1, hasSideEffects = 1, isConvergent = 1,
++    isNotDuplicable = 1 in {
+   let Predicates = [HasVendorXBDLDMA, IsRV64], mayLoad = 1, mayStore = 1 in {
+     def PseudoBDL_DMA_LAUNCH_RAW
+         : Pseudo<(outs), (ins GPR:$exec), []> {
+@@ -427,6 +428,20 @@ let isPseudo = 1, isCodeGenOnly = 1, hasSideEffects = 1, isConvergent = 1 in {
+         : Pseudo<(outs), (ins uimm6:$eid, GPRNoX0:$wait_shl2, GPRNoX0:$w1c, GPR:$exec), []> {
+       let Size = 16;
+     }
++    // Checked DMA_STATUS poll loop (exact dynamic size via getInstSizeInBytes, max 88B).
++    let Constraints = "@earlyclobber $rd,@earlyclobber $tmp1,@earlyclobber $tmp2" in
++    def PseudoBDL_DMA_POLL_STATUS
++        : Pseudo<(outs GPRNoX0:$rd, GPRNoX0:$tmp1, GPRNoX0:$tmp2),
++                 (ins i64imm:$has_guard, GPR:$guard, i64imm:$ch_mask,
++                      GPR:$max_iters, i64imm:$trap_on_err), []> {
++      let Size = 88;
++    }
++    // Checked dma.g.wait (`bdl.dma.g.wait` + `srli 16` + `beq` + `ebreak`, 16B).
++    let Constraints = "@earlyclobber $rd,@earlyclobber $tmp1" in
++    def PseudoBDL_DMA_G_WAIT_CHECKED
++        : Pseudo<(outs GPRNoX0:$rd, GPRNoX0:$tmp1), (ins uimm4:$gid), []> {
++      let Size = 16;
++    }
+   }
+ 
+   let Predicates = [HasVendorXBDLEvt, IsRV64], mayLoad = 1, mayStore = 1 in {
+@@ -442,8 +457,26 @@ let isPseudo = 1, isCodeGenOnly = 1, hasSideEffects = 1, isConvergent = 1 in {
+     def PseudoBDL_RVM_INQUIRE_PHASE : Pseudo<(outs GPR:$rd), (ins uimm6:$eid), []> {
+       let Size = 12;
+     }
++    // CPU monotonic event poll (`bdl.event.count.r` + `bltu`, 8B).
++    let Constraints = "@earlyclobber $tmp1" in
++    def PseudoBDL_EVENT_CPU_POLL_GE
++        : Pseudo<(outs GPRNoX0:$tmp1), (ins uimm6:$eid, GPR:$exp_cnt), []> {
++      let Size = 8;
++    }
++    // Dynamic-count RVV inquire+arrive loop (`beq` + `addi` + `v.inquire` + `v.arrive` + `addi` + `bne`, 24B).
++    let Constraints = "@earlyclobber $tmp1" in
++    def PseudoBDL_RVV_INQUIRE_ARRIVE_DYN
++        : Pseudo<(outs GPRNoX0:$tmp1), (ins uimm6:$eid, GPR:$cnt), []> {
++      let Size = 24;
++    }
++    // Dynamic-count RVM arrive loop (`beq` + `addi` + `m.arrive` + `addi` + `bne`, 20B).
++    let Constraints = "@earlyclobber $tmp1" in
++    def PseudoBDL_RVM_ARRIVE_DYN
++        : Pseudo<(outs GPRNoX0:$tmp1), (ins uimm6:$eid, GPR:$cnt), []> {
++      let Size = 20;
++    }
+   }
+-} // isPseudo = 1, hasSideEffects = 1, isConvergent = 1
++} // isPseudo = 1, hasSideEffects = 1, isConvergent = 1, isNotDuplicable = 1
+ 
+ //===----------------------------------------------------------------------===//
+ // D6 Custom-2 RISCVVPseudo Definitions (Full RISCVInsertVSETVLI Integration)
+diff --git a/llvm/test/CodeGen/RISCV/xbdl-intrinsics-and-bf16.ll b/llvm/test/CodeGen/RISCV/xbdl-intrinsics-and-bf16.ll
+index 8079be282ef7..2cb5093daebc 100644
+--- a/llvm/test/CodeGen/RISCV/xbdl-intrinsics-and-bf16.ll
++++ b/llvm/test/CodeGen/RISCV/xbdl-intrinsics-and-bf16.ll
+@@ -191,6 +191,40 @@ define bfloat @test_bf16_minmaxnum_reduction(<16 x bfloat> %v) #0 {
+   ret bfloat %sum
+ }
+ 
++; 11. Verify PreEmit sync-poll pseudos preserve exact 1:1 physical sync ops (even
++;     with constant guard=0) and inline error/BUSY/DONE masks without spilling.
++define i64 @test_preemit_sync_poll_pseudos(i64 %exp, i64 %cnt) #0 {
++; CHECK-LABEL: test_preemit_sync_poll_pseudos:
++; CHECK:       bdl.dmac.csrr {{[a-z0-9]+}}, 18
++; CHECK-NEXT:  beqz zero,
++; CHECK:       lui {{[a-z0-9]+}}, 262276
++; CHECK:       addi {{[a-z0-9]+}}, {{[a-z0-9]+}}, 8
++; CHECK:       ebreak
++; CHECK:       j .LBB
++; CHECK:       li {{[a-z0-9]+}}, 0
++; CHECK:       bdl.dma.g.wait {{[a-z0-9]+}}, 2
++; CHECK:       srli {{[a-z0-9]+}}, {{[a-z0-9]+}}, 16
++; CHECK:       ebreak
++; CHECK:       bdl.event.count.r {{[a-z0-9]+}}, 3
++; CHECK:       bltu
++; CHECK:       bdl.v.inquire zero, 4
++; CHECK-NEXT:  bdl.v.arrive 4
++; CHECK:       bdl.m.arrive 5
++; CHECK:       ret
++  %st = call i64 @llvm.riscv.bdl.dma.poll.status(i32 1, i64 0, i32 3, i64 1024, i32 1)
++  %gw = call i64 @llvm.riscv.bdl.dma.g.wait.checked(i32 2)
++  call void @llvm.riscv.bdl.event.cpu.poll.ge(i32 3, i64 %exp)
++  call void @llvm.riscv.bdl.rvv.inquire.and.arrive.dyn(i32 4, i64 %cnt)
++  call void @llvm.riscv.bdl.rvm.arrive.dyn(i32 5, i64 %cnt)
++  %res = or i64 %st, %gw
++  ret i64 %res
++}
++
++declare i64 @llvm.riscv.bdl.dma.poll.status(i32, i64, i32, i64, i32)
++declare i64 @llvm.riscv.bdl.dma.g.wait.checked(i32)
++declare void @llvm.riscv.bdl.event.cpu.poll.ge(i32, i64)
++declare void @llvm.riscv.bdl.rvv.inquire.and.arrive.dyn(i32, i64)
++declare void @llvm.riscv.bdl.rvm.arrive.dyn(i32, i64)
+ declare bfloat @llvm.vector.reduce.fmaximumnum.v16bf16(<16 x bfloat>)
+ declare bfloat @llvm.vector.reduce.fminimumnum.v16bf16(<16 x bfloat>)
+ declare bfloat @llvm.vector.reduce.fmaximumnum.v2bf16(<2 x bfloat>)
+-- 
+2.34.1
+
